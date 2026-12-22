@@ -9,7 +9,11 @@ pub const UNREAD_SAFETY_CAP: usize = 2000;
 pub const MAX_SINGLE_PASS_CHARS: usize = 22_000;
 pub const CHUNK_TARGET_CHARS: usize = 16_000;
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.1-flash-lite";
+pub const MIN_AUTO_MESSAGES: usize = 3;
+pub const MAX_AUTO_RULES: usize = 10;
+pub const MAX_BUFFER_PER_CHANNEL: usize = 500;
 
+const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 3_600_000;
 const BURST_WINDOW_MS: u64 = 120_000;
 const EMBED_DESCRIPTION_LIMIT: usize = 4096;
@@ -92,6 +96,87 @@ impl SummaryFormat {
          _ => None,
       }
    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoTriggerKind {
+   Interval,
+   Messages,
+}
+
+impl AutoTriggerKind {
+   pub const ALL: [Self; 2] = [Self::Interval, Self::Messages];
+
+   pub const fn as_str(self) -> &'static str {
+      match self {
+         Self::Interval => "interval",
+         Self::Messages => "messages",
+      }
+   }
+
+   pub const fn label(self) -> &'static str {
+      match self {
+         Self::Interval => "Interval",
+         Self::Messages => "Messages",
+      }
+   }
+
+   pub fn parse(value: &str) -> Option<Self> {
+      match value {
+         "interval" => Some(Self::Interval),
+         "messages" => Some(Self::Messages),
+         _ => None,
+      }
+   }
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoRule {
+   pub channel_id:        u64,
+   pub channel_title:     String,
+   pub enabled:           bool,
+   pub trigger_kind:      AutoTriggerKind,
+   pub interval_minutes:  u64,
+   pub message_threshold: usize,
+   pub webhook_tab:       Option<SummaryFormat>,
+   pub last_run_at:       u64,
+}
+
+impl AutoRule {
+   pub fn default_for(channel_id: u64, channel_title: String) -> Self {
+      Self {
+         channel_id,
+         channel_title,
+         enabled: false,
+         trigger_kind: AutoTriggerKind::Messages,
+         interval_minutes: 180,
+         message_threshold: 100,
+         webhook_tab: None,
+         last_run_at: 0,
+      }
+   }
+
+   pub fn is_interval_due(&self, now_ms: u64, buffered: usize) -> bool {
+      if !self.enabled || self.trigger_kind != AutoTriggerKind::Interval {
+         return false;
+      }
+      if buffered < MIN_AUTO_MESSAGES {
+         return false;
+      }
+      let period_ms = self.interval_minutes.clamp(60, 1440) * MINUTE_MS;
+      now_ms.saturating_sub(self.last_run_at) >= period_ms
+   }
+
+   pub fn is_threshold_due(&self, buffered: usize) -> bool {
+      self.enabled
+         && self.trigger_kind == AutoTriggerKind::Messages
+         && buffered >= self.message_threshold.clamp(100, 500)
+   }
+}
+
+pub fn format_interval_label(minutes: u64) -> String {
+   let hours = ((minutes.clamp(60, 1440) + 30) / 60).clamp(1, 24);
+   format!("{hours}h")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1498,5 +1583,24 @@ mod tests {
       assert_eq!(tabs[2].0, SummaryFormat::Tldr);
       assert_eq!(tabs[3].0, SummaryFormat::Decisions);
       assert_eq!(language_name("ko-KR"), "Korean");
+   }
+
+   #[test]
+   fn auto_rule_triggers_safely() {
+      let mut rule = AutoRule::default_for(123, "#general".to_owned());
+      assert!(!rule.is_threshold_due(200));
+      rule.enabled = true;
+      rule.message_threshold = 100;
+      assert!(!rule.is_threshold_due(99));
+      assert!(rule.is_threshold_due(100));
+
+      rule.trigger_kind = AutoTriggerKind::Interval;
+      rule.interval_minutes = 60;
+      rule.last_run_at = 1_000_000;
+      assert!(!rule.is_interval_due(1_000_000 + 2 * 60 * MINUTE_MS, 2));
+      assert!(!rule.is_interval_due(1_000_000 + 30 * MINUTE_MS, 5));
+      assert!(rule.is_interval_due(1_000_000 + 60 * MINUTE_MS, 5));
+      assert_eq!(format_interval_label(60), "1h");
+      assert_eq!(format_interval_label(180), "3h");
    }
 }

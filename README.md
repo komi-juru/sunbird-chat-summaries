@@ -24,3 +24,4 @@ Summarize Discord channels in seconds using Gemini AI, built natively for [Sunbi
   - **Unread**: Messages since your last read marker
   - **New**: Messages since your last summary in that channel
 - Click **Summarize** to generate **Topics**, **Time**, **TL;DR**, and **Decisions** tabs at once. Mentions are clickable, recent summaries are saved in **History**, and you can send any tab to your Discord webhook.
+- Right-click any channel → **Auto-Summarize** (or open **Manage Auto-Summarize Channels** in plugin settings) to automatically summarize new messages on a schedule (1 – 24 hours) or message count (100 – 500 messages), saved to **History** and optionally sent to your Discord webhook.

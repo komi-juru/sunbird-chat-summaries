@@ -1,9 +1,13 @@
 use crate::core::{
+   AutoRule,
+   AutoTriggerKind,
    CollectMode,
    MESSAGE_COUNTS,
+   MIN_AUTO_MESSAGES,
    SummaryFormat,
    TIME_RANGES,
    format_clock,
+   format_interval_label,
    format_short_datetime,
    is_segment_header,
    mentions_to_names,
@@ -30,6 +34,7 @@ use crate::sunbird::plugin::{
       Stack,
       Text,
       TextStyle,
+      Toggle,
       open_dialog,
    },
 };
@@ -37,6 +42,7 @@ use crate::sunbird::plugin::{
 // Top-level action tags
 pub const TAG_HEADER_BTN: u32 = 1;
 pub const TAG_MENU_CHANNEL: u32 = 2;
+pub const TAG_MENU_AUTO: u32 = 3;
 
 // Summarize dialog tags
 pub const TAG_DASH_ROOT: u32 = 100;
@@ -44,6 +50,7 @@ pub const TAG_DASH_MODE_SEG: u32 = 101;
 pub const TAG_DASH_MODE_BTN_BASE: u32 = 102; // 102..=105 (mobile fallback)
 pub const TAG_DASH_VALUE_SLIDER: u32 = 106;
 pub const TAG_DASH_VALUE_BTN_BASE: u32 = 107; // 107..=111 (mobile fallback)
+pub const TAG_DASH_FOOTER_AUTO: u32 = 118;
 pub const TAG_DASH_FOOTER_HISTORY: u32 = 119;
 pub const TAG_DASH_FOOTER_CANCEL: u32 = 120;
 pub const TAG_DASH_FOOTER_RUN: u32 = 121;
@@ -64,6 +71,18 @@ pub const TAG_HIST_FOOTER_CLEAR: u32 = 390;
 pub const TAG_HIST_FOOTER_BACK: u32 = 391;
 pub const TAG_HIST_FOOTER_WEBHOOK: u32 = 392;
 pub const TAG_HIST_FOOTER_COPY: u32 = 393;
+
+// Auto-Summarize dialog tags
+pub const TAG_AUTO_ROOT: u32 = 400;
+pub const TAG_AUTO_ENABLE_TOGGLE: u32 = 401;
+pub const TAG_AUTO_TRIGGER_SEG: u32 = 402;
+pub const TAG_AUTO_VALUE_SLIDER: u32 = 403;
+pub const TAG_AUTO_WEBHOOK_SEG: u32 = 404;
+pub const TAG_AUTO_RUN_NOW: u32 = 405;
+pub const TAG_AUTO_SELECT_BASE: u32 = 420; // 420..=439
+pub const TAG_AUTO_DEL_BASE: u32 = 450; // 450..=469
+pub const TAG_AUTO_FOOTER_BACK: u32 = 490;
+pub const TAG_AUTO_FOOTER_DONE: u32 = 491;
 
 #[derive(Clone, Debug)]
 pub struct DashboardState {
@@ -147,6 +166,39 @@ pub struct HistoryView {
    pub row_buttons: Vec<Node>,
    pub detail_slot: Option<Node>,
    pub detail_node: Option<Node>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoChannelEntry {
+   pub rule:           AutoRule,
+   pub buffered_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoState {
+   pub entries:     Vec<AutoChannelEntry>,
+   pub selected:    usize,
+   pub has_webhook: bool,
+}
+
+impl AutoState {
+   pub fn current(&self) -> Option<&AutoChannelEntry> {
+      self.entries.get(self.selected)
+   }
+
+   pub fn current_mut(&mut self) -> Option<&mut AutoChannelEntry> {
+      self.entries.get_mut(self.selected)
+   }
+}
+
+pub struct AutoView {
+   pub _dialog:       Mounted,
+   pub root_tag:      u32,
+   pub split:         bool,
+   pub row_buttons:   Vec<Node>,
+   pub detail_slot:   Node,
+   pub detail_inner:  Option<Node>,
+   pub value_caption: Option<Node>,
 }
 
 fn col(gap: Space) -> Component {
@@ -344,12 +396,16 @@ fn populate_dashboard_footer(footer: &Node, old: &mut Vec<Node>, busy: bool, has
       }
       return;
    }
+   if let Some(b) = button_node(TAG_DASH_FOOTER_AUTO, "Auto", None, ButtonStyle::Ghost, false, false) {
+      footer.insert(&b, None);
+      old.push(b);
+   }
    if has_history
       && let Some(b) = button_node(
          TAG_DASH_FOOTER_HISTORY,
          "History",
          None,
-         ButtonStyle::Secondary,
+         ButtonStyle::Ghost,
          false,
          false,
       )
@@ -1053,6 +1109,312 @@ pub fn select_history_item(
       if let Some(next) = build_history_detail(&items[sel_idx], offset_sec) {
          slot.insert(&next, None);
          view.detail_node = Some(next);
+      }
+   }
+}
+
+fn auto_caption_text(rule: &AutoRule) -> String {
+   match rule.trigger_kind {
+      AutoTriggerKind::Interval => {
+         format!(
+            "Every {} (runs if ≥{MIN_AUTO_MESSAGES} new messages)",
+            format_interval_label(rule.interval_minutes)
+         )
+      },
+      AutoTriggerKind::Messages => {
+         format!("Every {} new messages", rule.message_threshold.clamp(100, 500))
+      },
+   }
+}
+
+fn auto_sidebar_button(entry: &AutoChannelEntry, active: bool) -> Component {
+   let (max_w, status) = if entry.rule.enabled {
+      match entry.rule.trigger_kind {
+         AutoTriggerKind::Interval => (15, format_interval_label(entry.rule.interval_minutes)),
+         AutoTriggerKind::Messages => (12, format!("{} msgs", entry.rule.message_threshold)),
+      }
+   } else {
+      (16, "Off".to_owned())
+   };
+   let name = clip_label(&entry.rule.channel_title, max_w);
+   Component::Button(Button {
+      label:    format!("{name} · {status}"),
+      icon:     None,
+      style:    ButtonStyle::Ghost,
+      active,
+      disabled: false,
+   })
+}
+
+fn build_auto_detail(state: &AutoState) -> Option<(Node, Option<Node>)> {
+   let wrap = Node::create(TAG_AUTO_ROOT, &col(Space::Md)).ok()?;
+   let Some(entry) = state.current() else {
+      if let Some(t) = text_node(
+         TAG_AUTO_ROOT,
+         "Open any channel and click Auto-Summarize to add it here.",
+         TextStyle::Muted,
+      ) {
+         wrap.insert(&t, None);
+      }
+      return Some((wrap, None));
+   };
+
+   let mut caption_node = None;
+
+   let header = Node::create(TAG_AUTO_ROOT, &col(Space::None)).ok()?;
+   if let Some(h) = text_node(TAG_AUTO_ROOT, &entry.rule.channel_title, TextStyle::Heading) {
+      header.insert(&h, None);
+   }
+   let sub = if entry.rule.enabled {
+      match entry.buffered_count {
+         0 => "No messages queued yet".to_owned(),
+         1 => "1 message queued".to_owned(),
+         n => format!("{n} messages queued"),
+      }
+   } else {
+      "Automatically summarizes new messages while Discord is open.".to_owned()
+   };
+   if let Some(s) = text_node(TAG_AUTO_ROOT, &sub, TextStyle::Muted) {
+      header.insert(&s, None);
+   }
+   wrap.insert(&header, None);
+
+   if let Ok(toggle) = Node::create(
+      TAG_AUTO_ENABLE_TOGGLE,
+      &Component::Toggle(Toggle {
+         label: "Enable auto-summarize".to_owned(),
+         on:    entry.rule.enabled,
+      }),
+   ) {
+      wrap.insert(&toggle, None);
+   }
+
+   if entry.rule.enabled {
+      let trigger_entries: Vec<SelectEntry> = AutoTriggerKind::ALL
+         .iter()
+         .map(|k| SelectEntry {
+            value: k.as_str().to_owned(),
+            label: k.label().to_owned(),
+         })
+         .collect();
+      if let Ok(seg) = Node::create_segmented(
+         TAG_AUTO_TRIGGER_SEG,
+         &Select {
+            entries:  trigger_entries,
+            selected: Some(entry.rule.trigger_kind.as_str().to_owned()),
+         },
+      ) {
+         wrap.insert(&seg, None);
+      }
+
+      let val_col = Node::create(TAG_AUTO_ROOT, &col(Space::Xs)).ok()?;
+      if let Some(cap) = text_node(TAG_AUTO_ROOT, &auto_caption_text(&entry.rule), TextStyle::Muted) {
+         val_col.insert(&cap, None);
+         caption_node = Some(cap);
+      }
+      let slider = match entry.rule.trigger_kind {
+         AutoTriggerKind::Interval => Slider {
+            min: 1.0,
+            max: 24.0,
+            step: 1.0,
+            value: ((entry.rule.interval_minutes.clamp(60, 1440) + 30) / 60).clamp(1, 24) as f32,
+            marks: vec![
+               SliderMark { value: 1.0, label: Some("1h".to_owned()) },
+               SliderMark { value: 6.0, label: Some("6h".to_owned()) },
+               SliderMark { value: 12.0, label: Some("12h".to_owned()) },
+               SliderMark { value: 24.0, label: Some("24h".to_owned()) },
+            ],
+         },
+         AutoTriggerKind::Messages => Slider {
+            min: 100.0,
+            max: 500.0,
+            step: 50.0,
+            value: entry.rule.message_threshold.clamp(100, 500) as f32,
+            marks: vec![
+               SliderMark { value: 100.0, label: Some("100".to_owned()) },
+               SliderMark { value: 200.0, label: Some("200".to_owned()) },
+               SliderMark { value: 300.0, label: Some("300".to_owned()) },
+               SliderMark { value: 400.0, label: Some("400".to_owned()) },
+               SliderMark { value: 500.0, label: Some("500".to_owned()) },
+            ],
+         },
+      };
+      if let Ok(s) = Node::create_slider(TAG_AUTO_VALUE_SLIDER, &slider) {
+         val_col.insert(&s, None);
+      }
+      wrap.insert(&val_col, None);
+
+      if state.has_webhook {
+         if let Ok(div) = Node::create(TAG_AUTO_ROOT, &Component::Divider) {
+            wrap.insert(&div, None);
+         }
+         let wh_col = Node::create(TAG_AUTO_ROOT, &col(Space::Xs)).ok()?;
+         if let Some(lbl) = text_node(TAG_AUTO_ROOT, "Auto-send to Discord Webhook", TextStyle::Muted) {
+            wh_col.insert(&lbl, None);
+         }
+         let selected_wh = entry
+            .rule
+            .webhook_tab
+            .map_or("off", SummaryFormat::as_str)
+            .to_owned();
+         let wh_entries = vec![
+            SelectEntry { value: "off".to_owned(), label: "Off".to_owned() },
+            SelectEntry { value: "topics".to_owned(), label: "Topics".to_owned() },
+            SelectEntry { value: "time".to_owned(), label: "Time".to_owned() },
+            SelectEntry { value: "tldr".to_owned(), label: "TL;DR".to_owned() },
+            SelectEntry { value: "decisions".to_owned(), label: "Decisions".to_owned() },
+         ];
+         if let Ok(seg) = Node::create_segmented(
+            TAG_AUTO_WEBHOOK_SEG,
+            &Select {
+               entries:  wh_entries,
+               selected: Some(selected_wh),
+            },
+         ) {
+            wh_col.insert(&seg, None);
+         }
+         wrap.insert(&wh_col, None);
+      }
+
+      if entry.buffered_count > 0
+         && let Ok(act_row) = Node::create(TAG_AUTO_ROOT, &row(Space::Xs, false))
+         && let Some(btn) = button_node(
+            TAG_AUTO_RUN_NOW,
+            &format!("Summarize {} buffered now", entry.buffered_count),
+            None,
+            ButtonStyle::Secondary,
+            false,
+            false,
+         )
+      {
+         act_row.insert(&btn, None);
+         wrap.insert(&act_row, None);
+      }
+   }
+
+   Some((wrap, caption_node))
+}
+
+pub fn open_auto_dialog(root_tag: u32, state: &AutoState) -> Result<AutoView, String> {
+   let root = Node::create(root_tag, &col(Space::Sm)).map_err(|e| format!("{e:?}"))?;
+   let mut row_buttons = Vec::new();
+   let mut split = false;
+
+   let detail_slot = Node::create(TAG_AUTO_ROOT, &col(Space::None)).map_err(|e| format!("{e:?}"))?;
+   let (detail_inner, value_caption) = match build_auto_detail(state) {
+      Some((inner, cap)) => {
+         detail_slot.insert(&inner, None);
+         (Some(inner), cap)
+      },
+      None => (None, None),
+   };
+
+   if !state.entries.is_empty()
+      && let Ok(panes) = Node::create_panes(TAG_AUTO_ROOT, 230, 420)
+   {
+      split = true;
+      let left = Node::create(TAG_AUTO_ROOT, &col(Space::Xs)).map_err(|e| format!("{e:?}"))?;
+      for (i, entry) in state.entries.iter().take(20).enumerate() {
+         let active = i == state.selected;
+         let btn = Node::create(
+            TAG_AUTO_SELECT_BASE + i as u32,
+            &auto_sidebar_button(entry, active),
+         )
+         .map_err(|e| format!("{e:?}"))?;
+         if let Ok(ctx_menu) = Node::create_context_menu(TAG_AUTO_ROOT) {
+            ctx_menu.insert(&btn, None);
+            if let Some(del) = button_node(
+               TAG_AUTO_DEL_BASE + i as u32,
+               "Remove",
+               Some("Trash"),
+               ButtonStyle::Danger,
+               false,
+               false,
+            ) {
+               ctx_menu.insert(&del, None);
+            }
+            left.insert(&ctx_menu, None);
+         } else {
+            left.insert(&btn, None);
+         }
+         row_buttons.push(btn);
+      }
+      panes.insert(&left, None);
+      panes.insert(&detail_slot, None);
+      root.insert(&panes, None);
+   } else {
+      root.insert(&detail_slot, None);
+   }
+
+   let footer = Node::create(TAG_AUTO_ROOT, &row(Space::Sm, false)).map_err(|e| format!("{e:?}"))?;
+   if let Some(b) = button_node(TAG_AUTO_FOOTER_BACK, "Back", None, ButtonStyle::Ghost, false, false) {
+      footer.insert(&b, None);
+   }
+   if let Some(b) = button_node(TAG_AUTO_FOOTER_DONE, "Done", None, ButtonStyle::Primary, false, false) {
+      footer.insert(&b, None);
+   }
+
+   let active_count = state.entries.iter().filter(|e| e.rule.enabled).count();
+   let subtitle = match active_count {
+      0 => "Manage automatic channel summaries".to_owned(),
+      1 => "1 active channel".to_owned(),
+      n => format!("{n} active channels"),
+   };
+
+   let dialog = open_dialog(
+      &Dialog {
+         title:    "Auto-Summarize".to_owned(),
+         subtitle: Some(subtitle),
+         size:     if split { DialogSize::Large } else { DialogSize::Medium },
+      },
+      &root,
+      Some(&footer),
+   )
+   .map_err(|e| format!("{e:?}"))?;
+
+   Ok(AutoView {
+      _dialog: dialog,
+      root_tag,
+      split,
+      row_buttons,
+      detail_slot,
+      detail_inner,
+      value_caption,
+   })
+}
+
+pub fn refresh_auto_view(view: &mut AutoView, state: &AutoState) {
+   if view.split {
+      for (i, btn) in view.row_buttons.iter().enumerate() {
+         if let Some(entry) = state.entries.get(i) {
+            let _ = btn.update(&auto_sidebar_button(entry, i == state.selected));
+         }
+      }
+   }
+   if let Some(old) = view.detail_inner.take() {
+      view.detail_slot.remove(&old);
+   }
+   view.value_caption = None;
+   if let Some((next, cap)) = build_auto_detail(state) {
+      view.detail_slot.insert(&next, None);
+      view.detail_inner = Some(next);
+      view.value_caption = cap;
+   }
+}
+
+pub fn update_auto_caption(view: &mut AutoView, state: &AutoState) {
+   if let Some(entry) = state.current() {
+      if let Some(cap) = &view.value_caption {
+         let _ = cap.update(&Component::Text(Text {
+            value: auto_caption_text(&entry.rule),
+            style: TextStyle::Muted,
+            color: None,
+         }));
+      }
+      if view.split
+         && let Some(btn) = view.row_buttons.get(state.selected)
+      {
+         let _ = btn.update(&auto_sidebar_button(entry, true));
       }
    }
 }

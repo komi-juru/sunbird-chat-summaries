@@ -3,10 +3,11 @@ mod core;
 mod ui;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use sunbird::plugin::{
+   gateway::{self, Filter as GatewayFilter, Payload, Subscription},
    host,
    json::Value as JsonValue,
    log::{self, Level},
@@ -31,7 +32,7 @@ use sunbird::plugin::{
       toast,
    },
 };
-use sunbird_sdk::Slot;
+use sunbird_sdk::{Event as GatewayEvent, Slot};
 
 use crate::api::{
    CollectParams,
@@ -42,19 +43,29 @@ use crate::api::{
    get_channel_checkpoint,
    get_discord_locale,
    load_channel_metadata,
+   parse_chat_message,
    read_channel_unread_state,
    save_channel_checkpoint,
    send_to_webhook,
    test_gemini_connection,
 };
 use crate::core::{
+   Author,
+   AutoRule,
+   AutoTriggerKind,
+   ChatAttachment,
+   ChatEmbed,
+   ChatMessage,
    CollectMode,
    DEFAULT_GEMINI_MODEL,
+   MAX_AUTO_RULES,
+   MAX_BUFFER_PER_CHANNEL,
    MESSAGE_COUNTS,
    SummaryFormat,
    TIME_RANGES,
    build_chat_log,
    format_clock,
+   is_conversation,
    is_discord_webhook_url,
    is_segment_header,
    json_escape,
@@ -67,11 +78,24 @@ use crate::core::{
    time_range_bounds,
 };
 use crate::ui::{
+   AutoChannelEntry,
+   AutoState,
+   AutoView,
    DashboardState,
    DashboardView,
    HistoryView,
    ResultView,
    SummaryResult,
+   TAG_AUTO_DEL_BASE,
+   TAG_AUTO_ENABLE_TOGGLE,
+   TAG_AUTO_FOOTER_BACK,
+   TAG_AUTO_FOOTER_DONE,
+   TAG_AUTO_RUN_NOW,
+   TAG_AUTO_SELECT_BASE,
+   TAG_AUTO_TRIGGER_SEG,
+   TAG_AUTO_VALUE_SLIDER,
+   TAG_AUTO_WEBHOOK_SEG,
+   TAG_DASH_FOOTER_AUTO,
    TAG_DASH_FOOTER_CANCEL,
    TAG_DASH_FOOTER_HISTORY,
    TAG_DASH_FOOTER_RUN,
@@ -87,25 +111,34 @@ use crate::ui::{
    TAG_HIST_FOOTER_WEBHOOK,
    TAG_HIST_SELECT_BASE,
    TAG_HIST_VARIANT_TABS,
+   TAG_MENU_AUTO,
    TAG_MENU_CHANNEL,
    TAG_RES_FOOTER_COPY,
    TAG_RES_FOOTER_HISTORY,
    TAG_RES_FOOTER_WEBHOOK,
    TAG_RES_TABS,
+   open_auto_dialog,
    open_dashboard,
    open_history_dialog,
    open_result_dialog,
+   refresh_auto_view,
    refresh_dashboard_scope,
    replace_result_body,
    select_history_item,
    set_dashboard_busy,
+   update_auto_caption,
    update_dashboard_caption,
    update_dashboard_progress,
 };
 
 const PREFS_STORAGE_KEY: &str = "dashboardOptions";
 const HISTORY_STORAGE_KEY: &str = "summaryHistory";
+const AUTO_RULES_STORAGE_KEY: &str = "autoRules";
 const HISTORY_LIMIT: usize = 20;
+const TAG_GW_MESSAGE_CREATE: u32 = 900;
+const TAG_DEFER_AUTO_TICK: u32 = 901;
+const TAG_DEFER_AUTO_RUN: u32 = 902;
+const AUTO_TICK_MS: u32 = 30_000;
 
 struct HeaderButton {
    node:     Node,
@@ -116,6 +149,8 @@ struct HeaderButton {
 struct Registrations {
    header_btn:   Option<HeaderButton>,
    channel_menu: Option<Action>,
+   auto_menu:    Option<Action>,
+   gw_messages:  Option<Subscription>,
 }
 
 enum ActiveDialog {
@@ -128,6 +163,10 @@ enum ActiveDialog {
    History {
       view:     HistoryView,
       selected: usize,
+   },
+   Auto {
+      view:  AutoView,
+      state: AutoState,
    },
 }
 
@@ -154,8 +193,12 @@ thread_local! {
    static DIALOG: RefCell<ActiveDialog> = const { RefCell::new(ActiveDialog::None) };
    static DASH_STATE: RefCell<Option<DashboardState>> = const { RefCell::new(None) };
    static HISTORY: RefCell<Vec<SummaryResult>> = const { RefCell::new(Vec::new()) };
+   static AUTO_RULES: RefCell<Vec<AutoRule>> = const { RefCell::new(Vec::new()) };
+   static AUTO_BUFFERS: RefCell<HashMap<u64, Vec<ChatMessage>>> = RefCell::new(HashMap::new());
+   static AUTO_DIRTY_BUFFERS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
    static NEXT_ROOT_SEQ: Cell<u32> = const { Cell::new(0) };
    static BUSY: Cell<bool> = const { Cell::new(false) };
+   static AUTO_BUSY: Cell<bool> = const { Cell::new(false) };
    static WEBHOOK_BUSY: Cell<bool> = const { Cell::new(false) };
    static CANCELLED: Cell<bool> = const { Cell::new(false) };
 }
@@ -203,6 +246,534 @@ fn set_busy(busy: bool) {
          });
       }
    });
+}
+
+fn load_auto_rules() -> Vec<AutoRule> {
+   let Some(raw) = storage::get(AUTO_RULES_STORAGE_KEY) else {
+      return Vec::new();
+   };
+   let Some(arr) = JsonValue::parse(&raw) else {
+      return Vec::new();
+   };
+   let mut out = Vec::new();
+   for entry in arr.items() {
+      let Some(channel_id) = entry.get("channelId").and_then(|v| v.unsigned()) else { continue };
+      let channel_title = entry
+         .get("channelTitle")
+         .and_then(|v| v.text())
+         .unwrap_or_else(|| format!("#channel-{channel_id}"));
+      let enabled = entry.get("enabled").and_then(|v| v.boolean()).unwrap_or(false);
+      let trigger_kind = entry
+         .get("triggerKind")
+         .and_then(|v| v.text())
+         .and_then(|s| AutoTriggerKind::parse(&s))
+         .unwrap_or(AutoTriggerKind::Messages);
+      let raw_mins = entry
+         .get("intervalMinutes")
+         .and_then(|v| v.unsigned())
+         .or_else(|| entry.get("intervalHours").and_then(|v| v.unsigned()).map(|h| h * 60))
+         .unwrap_or(180);
+      let interval_minutes = ((raw_mins.clamp(60, 1440) + 30) / 60).clamp(1, 24) * 60;
+      let message_threshold = entry
+         .get("messageThreshold")
+         .and_then(|v| v.unsigned())
+         .unwrap_or(100)
+         .clamp(100, 500) as usize;
+      let webhook_tab = entry
+         .get("webhookTab")
+         .and_then(|v| v.text())
+         .and_then(|s| SummaryFormat::parse(&s));
+      let last_run_at = entry.get("lastRunAt").and_then(|v| v.unsigned()).unwrap_or(0);
+      out.push(AutoRule {
+         channel_id,
+         channel_title,
+         enabled,
+         trigger_kind,
+         interval_minutes,
+         message_threshold,
+         webhook_tab,
+         last_run_at,
+      });
+   }
+   out.truncate(MAX_AUTO_RULES);
+   out
+}
+
+fn save_auto_rules(rules: &[AutoRule]) {
+   let mut out = String::from("[");
+   for (i, r) in rules.iter().take(MAX_AUTO_RULES).enumerate() {
+      if i > 0 {
+         out.push(',');
+      }
+      let wh = match r.webhook_tab {
+         Some(f) => json_escape(f.as_str()),
+         None => "null".to_owned(),
+      };
+      out.push_str(&format!(
+         "{{\"channelId\":\"{}\",\"channelTitle\":{},\"enabled\":{},\"triggerKind\":{},\"intervalMinutes\":{},\"messageThreshold\":{},\"webhookTab\":{wh},\"lastRunAt\":{}}}",
+         r.channel_id,
+         json_escape(&r.channel_title),
+         r.enabled,
+         json_escape(r.trigger_kind.as_str()),
+         r.interval_minutes,
+         r.message_threshold,
+         r.last_run_at,
+      ));
+   }
+   out.push(']');
+   let _ = storage::set(AUTO_RULES_STORAGE_KEY, &out);
+}
+
+fn auto_buffer_key(channel_id: u64) -> String {
+   format!("autoBuf:{channel_id}")
+}
+
+fn serialize_author_compact(a: &Author) -> String {
+   let gn = match &a.global_name {
+      Some(s) => json_escape(s),
+      None => "null".to_owned(),
+   };
+   format!("[\"{}\",{},{gn}]", a.id, json_escape(&a.username))
+}
+
+fn parse_author_compact(val: &JsonValue) -> Option<Author> {
+   let items = val.items();
+   let id = items.first()?.unsigned()?;
+   let username = items.get(1)?.text()?;
+   let global_name = items.get(2).and_then(|v| v.text());
+   Some(Author {
+      id,
+      username,
+      global_name,
+      bot: false,
+   })
+}
+
+fn save_auto_buffer(channel_id: u64, list: &[ChatMessage]) {
+   let key = auto_buffer_key(channel_id);
+   if list.is_empty() {
+      storage::delete(&key);
+      return;
+   }
+   let start = list.len().saturating_sub(MAX_BUFFER_PER_CHANNEL);
+   let mut out = String::from("[");
+   for (i, m) in list[start..].iter().enumerate() {
+      if i > 0 {
+         out.push(',');
+      }
+      out.push_str(&format!(
+         "{{\"id\":\"{}\",\"k\":{},\"ts\":{},\"c\":{}",
+         m.id,
+         m.kind,
+         m.timestamp_ms,
+         json_escape(&m.content),
+      ));
+      if let Some(a) = &m.author {
+         out.push_str(",\"a\":");
+         out.push_str(&serialize_author_compact(a));
+      }
+      if !m.attachments.is_empty() {
+         out.push_str(",\"at\":[");
+         for (j, att) in m.attachments.iter().enumerate() {
+            if j > 0 {
+               out.push(',');
+            }
+            let desc = match &att.description {
+               Some(d) => json_escape(d),
+               None => "null".to_owned(),
+            };
+            out.push_str(&format!("[{},{desc}]", json_escape(&att.filename)));
+         }
+         out.push(']');
+      }
+      if !m.embeds.is_empty() {
+         out.push_str(",\"em\":[");
+         for (j, em) in m.embeds.iter().enumerate() {
+            if j > 0 {
+               out.push(',');
+            }
+            let t = match &em.title {
+               Some(s) => json_escape(s),
+               None => "null".to_owned(),
+            };
+            let d = match &em.description {
+               Some(s) => json_escape(s),
+               None => "null".to_owned(),
+            };
+            out.push_str(&format!("[{t},{d}]"));
+         }
+         out.push(']');
+      }
+      if !m.stickers.is_empty() {
+         out.push_str(",\"st\":[");
+         for (j, s) in m.stickers.iter().enumerate() {
+            if j > 0 {
+               out.push(',');
+            }
+            out.push_str(&json_escape(s));
+         }
+         out.push(']');
+      }
+      if !m.forwarded_contents.is_empty() {
+         out.push_str(",\"fw\":[");
+         for (j, s) in m.forwarded_contents.iter().enumerate() {
+            if j > 0 {
+               out.push(',');
+            }
+            out.push_str(&json_escape(s));
+         }
+         out.push(']');
+      }
+      if let Some(ri) = m.reply_to_id {
+         out.push_str(&format!(",\"ri\":\"{ri}\""));
+      }
+      if let Some(ra) = &m.referenced_author {
+         out.push_str(",\"ra\":");
+         out.push_str(&serialize_author_compact(ra));
+      }
+      out.push('}');
+   }
+   out.push(']');
+   let _ = storage::set(&key, &out);
+}
+
+fn load_auto_buffers(rules: &[AutoRule]) -> HashMap<u64, Vec<ChatMessage>> {
+   let mut map = HashMap::new();
+   for rule in rules.iter().filter(|r| r.enabled) {
+      let Some(raw) = storage::get(&auto_buffer_key(rule.channel_id)) else {
+         continue;
+      };
+      let Some(arr) = JsonValue::parse(&raw) else {
+         continue;
+      };
+      let mut list = Vec::new();
+      for entry in arr.items() {
+         let Some(id) = entry.get("id").and_then(|v| v.unsigned()) else { continue };
+         let kind = entry.get("k").and_then(|v| v.unsigned()).unwrap_or(0) as u8;
+         let timestamp_ms = entry.get("ts").and_then(|v| v.unsigned()).unwrap_or(0);
+         let content = entry.get("c").and_then(|v| v.text()).unwrap_or_default();
+         let author = entry.get("a").and_then(|v| parse_author_compact(&v));
+         let attachments = entry
+            .get("at")
+            .map(|a| {
+               a.items()
+                  .into_iter()
+                  .filter_map(|pair| {
+                     let p = pair.items();
+                     Some(ChatAttachment {
+                        filename:    p.first()?.text()?,
+                        description: p.get(1).and_then(|v| v.text()),
+                     })
+                  })
+                  .collect()
+            })
+            .unwrap_or_default();
+         let embeds = entry
+            .get("em")
+            .map(|e| {
+               e.items()
+                  .into_iter()
+                  .map(|pair| {
+                     let p = pair.items();
+                     ChatEmbed {
+                        title:       p.first().and_then(|v| v.text()),
+                        description: p.get(1).and_then(|v| v.text()),
+                     }
+                  })
+                  .collect()
+            })
+            .unwrap_or_default();
+         let stickers = entry
+            .get("st")
+            .map(|s| s.items().into_iter().filter_map(|v| v.text()).collect())
+            .unwrap_or_default();
+         let forwarded_contents = entry
+            .get("fw")
+            .map(|f| f.items().into_iter().filter_map(|v| v.text()).collect())
+            .unwrap_or_default();
+         let reply_to_id = entry.get("ri").and_then(|v| v.unsigned());
+         let referenced_author = entry.get("ra").and_then(|v| parse_author_compact(&v));
+         list.push(ChatMessage {
+            id,
+            kind,
+            timestamp_ms,
+            content,
+            author,
+            attachments,
+            embeds,
+            stickers,
+            reactions: Vec::new(),
+            poll: None,
+            forwarded_contents,
+            reply_to_id,
+            referenced_author,
+         });
+      }
+      if list.len() > MAX_BUFFER_PER_CHANNEL {
+         let drop_n = list.len() - MAX_BUFFER_PER_CHANNEL;
+         list.drain(0..drop_n);
+      }
+      if !list.is_empty() {
+         map.insert(rule.channel_id, list);
+      }
+   }
+   map
+}
+
+fn flush_dirty_auto_buffers() {
+   let dirty: Vec<u64> = AUTO_DIRTY_BUFFERS.with_borrow_mut(|set| set.drain().collect());
+   if dirty.is_empty() {
+      return;
+   }
+   AUTO_BUFFERS.with_borrow(|buffers| {
+      for ch_id in dirty {
+         match buffers.get(&ch_id) {
+            Some(list) => save_auto_buffer(ch_id, list),
+            None => storage::delete(&auto_buffer_key(ch_id)),
+         }
+      }
+   });
+}
+
+fn upsert_auto_rule(rule: &AutoRule) -> Result<(), String> {
+   AUTO_RULES.with_borrow_mut(|rules| {
+      if let Some(existing) = rules.iter_mut().find(|r| r.channel_id == rule.channel_id) {
+         if !rule.enabled {
+            AUTO_BUFFERS.with_borrow_mut(|b| b.remove(&rule.channel_id));
+            AUTO_DIRTY_BUFFERS.with_borrow_mut(|d| {
+               d.remove(&rule.channel_id);
+            });
+            storage::delete(&auto_buffer_key(rule.channel_id));
+         }
+         *existing = rule.clone();
+      } else if rule.enabled {
+         let active_count = rules.iter().filter(|r| r.enabled).count();
+         if active_count >= MAX_AUTO_RULES {
+            return Err(format!("Up to {MAX_AUTO_RULES} auto-summarize channels allowed."));
+         }
+         rules.push(rule.clone());
+      }
+      // Clean out disabled rules when list grows
+      rules.retain(|r| r.enabled);
+      save_auto_rules(rules);
+      Ok(())
+   })
+}
+
+async fn open_auto_manager(focus_channel: Option<u64>) {
+   let mut entries: Vec<AutoChannelEntry> = AUTO_RULES.with_borrow(|rules| {
+      AUTO_BUFFERS.with_borrow(|buffers| {
+         rules
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| AutoChannelEntry {
+               buffered_count: buffers.get(&r.channel_id).map_or(0, Vec::len),
+               rule:           r.clone(),
+            })
+            .collect()
+      })
+   });
+
+   let mut selected = 0usize;
+   if let Some(ch_id) = focus_channel {
+      if let Some(pos) = entries.iter().position(|e| e.rule.channel_id == ch_id) {
+         selected = pos;
+      } else {
+         let meta = load_channel_metadata(ch_id, &[]).await;
+         let channel_title = if meta.guild_id.is_some() {
+            format!("#{}", meta.channel_name)
+         } else {
+            meta.channel_name.clone()
+         };
+         let mut rule = AutoRule::default_for(ch_id, channel_title);
+         rule.last_run_at = host::now();
+         let buffered_count = AUTO_BUFFERS.with_borrow(|b| b.get(&ch_id).map_or(0, Vec::len));
+         entries.insert(0, AutoChannelEntry {
+            rule,
+            buffered_count,
+         });
+         selected = 0;
+      }
+   }
+
+   let has_webhook = is_discord_webhook_url(&PluginSettings::load().webhook_url);
+   let state = AutoState {
+      entries,
+      selected,
+      has_webhook,
+   };
+   let root_tag = next_dialog_root_tag();
+   match open_auto_dialog(root_tag, &state) {
+      Ok(view) => DIALOG.set(ActiveDialog::Auto { view, state }),
+      Err(err) => toast(&format!("Could not open Auto-Summarize: {err}")),
+   }
+}
+
+async fn run_auto_summary(channel_id: u64) {
+   if BUSY.get() || AUTO_BUSY.replace(true) {
+      return;
+   }
+   let rule = AUTO_RULES.with_borrow(|rules| {
+      rules
+         .iter()
+         .find(|r| r.channel_id == channel_id && r.enabled)
+         .cloned()
+   });
+   let Some(rule) = rule else {
+      AUTO_BUSY.set(false);
+      return;
+   };
+   let cfg = PluginSettings::load();
+   if cfg.api_key.trim().is_empty() {
+      AUTO_BUSY.set(false);
+      return;
+   }
+   let messages = AUTO_BUFFERS.with_borrow_mut(|b| b.remove(&channel_id).unwrap_or_default());
+   AUTO_DIRTY_BUFFERS.with_borrow_mut(|d| {
+      d.remove(&channel_id);
+   });
+   storage::delete(&auto_buffer_key(channel_id));
+   if messages.is_empty() {
+      AUTO_BUSY.set(false);
+      return;
+   }
+
+   let meta = load_channel_metadata(channel_id, &messages).await;
+   let language = resolve_target_language(&cfg).await;
+   let now = host::now();
+   let offset = local_offset_sec(now);
+   let segments = split_by_span(&messages, offset);
+
+   let mut tagged_ctx = TaggedLogContext::new(&meta);
+   let (chat_log, counted, msg_refs) = build_chat_log(&segments, &mut tagged_ctx, offset);
+   if counted == 0 || chat_log.trim().is_empty() {
+      AUTO_BUSY.set(false);
+      return;
+   }
+
+   let model = cfg.active_model();
+   let generated = generate_all_tabs_with_auto_chunking(
+      &cfg.api_key,
+      &model,
+      &chat_log,
+      &language,
+      &cfg.custom_prompt,
+      || false,
+      |_, _| {},
+   )
+   .await;
+
+   let raw_all = match generated {
+      Ok(r) => r,
+      Err(err) => {
+         log::write(Level::Warn, &format!("auto-summary failed for {channel_id}: {err}"));
+         // Put messages back so they aren't lost on transient API error
+         AUTO_BUFFERS.with_borrow_mut(|b| {
+            let entry = b.entry(channel_id).or_default();
+            let mut combined = messages;
+            combined.append(entry);
+            if combined.len() > MAX_BUFFER_PER_CHANNEL {
+               let drop_n = combined.len() - MAX_BUFFER_PER_CHANNEL;
+               combined.drain(0..drop_n);
+            }
+            *entry = combined;
+         });
+         AUTO_DIRTY_BUFFERS.with_borrow_mut(|d| {
+            d.insert(channel_id);
+         });
+         AUTO_BUSY.set(false);
+         return;
+      },
+   };
+
+   let raw_variants = parse_all_tabs_response(&raw_all);
+   let variants: Vec<(SummaryFormat, String)> = raw_variants
+      .into_iter()
+      .map(|(fmt, body)| {
+         let with_mentions = tagged_ctx.people_tags.resolve(&body);
+         let resolved = msg_refs.resolve(&with_mentions, meta.guild_id, channel_id);
+         (fmt, resolved)
+      })
+      .collect();
+
+   let (initial_fmt, initial_summary) = variants
+      .first()
+      .cloned()
+      .unwrap_or_else(|| (SummaryFormat::Topics, raw_all));
+
+   let (first_ts, last_ts) = time_range_bounds(&messages);
+   let finished_at = host::now();
+   if let Some(last_msg) = messages.last() {
+      save_channel_checkpoint(channel_id, last_msg.id, finished_at);
+   }
+
+   AUTO_RULES.with_borrow_mut(|rules| {
+      if let Some(r) = rules.iter_mut().find(|r| r.channel_id == channel_id) {
+         r.last_run_at = finished_at;
+         save_auto_rules(rules);
+      }
+   });
+
+   let mut names_map: HashMap<u64, String> = HashMap::new();
+   for msg in &messages {
+      if let Some(a) = &msg.author {
+         names_map.insert(a.id, meta.display_name(Some(a)));
+      }
+      if let Some(a) = &msg.referenced_author {
+         names_map.insert(a.id, meta.display_name(Some(a)));
+      }
+   }
+   for &uid in meta.user_by_id.keys() {
+      names_map.entry(uid).or_insert_with(|| meta.display_name_by_id(uid));
+   }
+
+   let channel_title = if meta.guild_id.is_some() {
+      format!("#{}", meta.channel_name)
+   } else {
+      meta.channel_name.clone()
+   };
+
+   let mut result = SummaryResult {
+      id: finished_at,
+      channel_id,
+      channel_title: channel_title.clone(),
+      format: initial_fmt,
+      summary: initial_summary,
+      variants,
+      message_count: messages.len(),
+      first_ts,
+      last_ts,
+      created_at: finished_at,
+      names: names_map.into_iter().collect(),
+   };
+
+   push_history(result.clone());
+
+   if let Some(wh_fmt) = rule.webhook_tab
+      && is_discord_webhook_url(&cfg.webhook_url)
+   {
+      let _ = result.select_variant(wh_fmt);
+      let title = format!("{} · {}", result.channel_title, result.format.label());
+      if let Err(err) = send_to_webhook(
+         &cfg.webhook_url,
+         &title,
+         &result.summary,
+         result.message_count,
+         |id| result.name_of(id),
+      )
+      .await
+      {
+         log::write(Level::Warn, &format!("auto-webhook failed: {err}"));
+      }
+   }
+
+   notify(
+      &format!("Auto Summary — {channel_title}"),
+      Some(&format!("{} messages saved to History.", result.message_count)),
+      false,
+   );
+
+   AUTO_BUSY.set(false);
 }
 
 fn load_history() -> Vec<SummaryResult> {
@@ -480,6 +1051,12 @@ fn define_plugin_settings() {
          description: Some("Optional extra instructions applied to summaries.".to_owned()),
          kind:        SettingKind::Text(String::new()),
       },
+      SettingSpec {
+         key:         "manageAuto".to_owned(),
+         title:       "Manage Auto-Summarize Channels".to_owned(),
+         description: Some("Configure automatic live-buffer summaries per channel.".to_owned()),
+         kind:        SettingKind::Button(Some(Icon::Mana("PaperClock".to_owned()))),
+      },
    ];
    settings::define(&specs);
 
@@ -692,8 +1269,28 @@ async fn run_summary_flow(channel_id: u64, mode: CollectMode, limit: usize, hour
       .unwrap_or_else(|| (SummaryFormat::Topics, raw_all));
 
    let (first_ts, last_ts) = time_range_bounds(&messages);
+   let finished_at = host::now();
    if let Some(last_msg) = messages.last() {
-      save_channel_checkpoint(channel_id, last_msg.id, host::now());
+      save_channel_checkpoint(channel_id, last_msg.id, finished_at);
+      // Sync live auto-summarize buffer so manually summarized messages aren't summarized again
+      AUTO_BUFFERS.with_borrow_mut(|buffers| {
+         if let Some(list) = buffers.get_mut(&channel_id) {
+            let before = list.len();
+            list.retain(|m| m.id > last_msg.id);
+            if list.len() != before {
+               save_auto_buffer(channel_id, list);
+               AUTO_DIRTY_BUFFERS.with_borrow_mut(|d| {
+                  d.remove(&channel_id);
+               });
+            }
+         }
+      });
+      AUTO_RULES.with_borrow_mut(|rules| {
+         if let Some(r) = rules.iter_mut().find(|r| r.channel_id == channel_id && r.enabled) {
+            r.last_run_at = finished_at;
+            save_auto_rules(rules);
+         }
+      });
    }
 
    let mut names_map: HashMap<u64, String> = HashMap::new();
@@ -715,7 +1312,6 @@ async fn run_summary_flow(channel_id: u64, mode: CollectMode, limit: usize, hour
       meta.channel_name.clone()
    };
 
-   let finished_at = host::now();
    let result = SummaryResult {
       id: finished_at,
       channel_id,
@@ -762,7 +1358,7 @@ struct ChatSummaries;
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_read, http],
    description: "Summarize Discord channels with Gemini AI in native Discord dialogs.",
-   version: "1.0.0",
+   version: "1.1.0",
    author: "komi-juru",
    min_sunbird: "2026.12.19.2012",
 )]
@@ -770,6 +1366,9 @@ impl Plugin for ChatSummaries {
    async fn init() -> Result<(), String> {
       define_plugin_settings();
       HISTORY.set(load_history());
+      let rules = load_auto_rules();
+      AUTO_BUFFERS.set(load_auto_buffers(&rules));
+      AUTO_RULES.set(rules);
 
       let mut regs = Registrations::default();
 
@@ -801,8 +1400,106 @@ impl Plugin for ChatSummaries {
       )
       .ok();
 
+      regs.auto_menu = add_menu_action(
+         TAG_MENU_AUTO,
+         MenuTarget::Channel,
+         &MessageAction {
+            row:         UiChoice {
+               label:  "Auto-Summarize".to_owned(),
+               icon:   Some(Icon::Mana("PaperClock".to_owned())),
+               danger: false,
+            },
+            priority:    11,
+            conditional: false,
+            children:    Vec::new(),
+         },
+      )
+      .ok();
+
+      regs.gw_messages = gateway::subscribe(
+         TAG_GW_MESSAGE_CREATE,
+         GatewayEvent::MessageCreate.name(),
+         GatewayFilter {
+            channel: None,
+            guild:   None,
+            author:  None,
+         },
+      )
+      .ok();
+
       REGS.set(regs);
+      host::defer(TAG_DEFER_AUTO_TICK, 0);
       Ok(())
+   }
+
+   async fn gateway_event(tag: u32, payload: &Payload) {
+      if tag != TAG_GW_MESSAGE_CREATE {
+         return;
+      }
+      let Some(channel_id) = payload.channel() else {
+         return;
+      };
+      let rule = AUTO_RULES.with_borrow(|rules| {
+         rules
+            .iter()
+            .find(|r| r.channel_id == channel_id && r.enabled)
+            .cloned()
+      });
+      let Some(rule) = rule else {
+         return;
+      };
+      let Some(msg) = parse_chat_message(&payload.json()) else {
+         return;
+      };
+      if !is_conversation(&msg) {
+         return;
+      }
+      let len = AUTO_BUFFERS.with_borrow_mut(|buffers| {
+         let list = buffers.entry(channel_id).or_default();
+         if list.last().is_some_and(|m| m.id == msg.id) {
+            return list.len();
+         }
+         list.push(msg);
+         if list.len() > MAX_BUFFER_PER_CHANNEL {
+            list.remove(0);
+         }
+         list.len()
+      });
+      AUTO_DIRTY_BUFFERS.with_borrow_mut(|d| {
+         d.insert(channel_id);
+      });
+
+      if rule.is_threshold_due(len) && !BUSY.get() && !AUTO_BUSY.get() {
+         host::defer(TAG_DEFER_AUTO_RUN, channel_id);
+      }
+   }
+
+   async fn deferred(tag: u32, id: u64) {
+      match tag {
+         TAG_DEFER_AUTO_RUN => {
+            run_auto_summary(id).await;
+         },
+         TAG_DEFER_AUTO_TICK => {
+            host::sleep(AUTO_TICK_MS).await;
+            flush_dirty_auto_buffers();
+            if !BUSY.get() && !AUTO_BUSY.get() {
+               let now = host::now();
+               let due_channel = AUTO_RULES.with_borrow(|rules| {
+                  AUTO_BUFFERS.with_borrow(|buffers| {
+                     rules.iter().find_map(|r| {
+                        let count = buffers.get(&r.channel_id).map_or(0, Vec::len);
+                        r.is_interval_due(now, count).then_some(r.channel_id)
+                     })
+                  })
+               });
+               if let Some(ch) = due_channel {
+                  run_auto_summary(ch).await;
+               }
+            }
+            host::defer(TAG_DEFER_AUTO_TICK, 0);
+         },
+         _ => {},
+      }
    }
 
    async fn setting_pressed(key: String) {
@@ -819,13 +1516,21 @@ impl Plugin for ChatSummaries {
                open_dashboard_for_channel(ch).await;
             }
          },
+         "manageAuto" => {
+            open_auto_manager(None).await;
+         },
          _ => {},
       }
    }
 
    async fn menu_action(tag: u32, _child: Option<u32>, target: MenuTarget, id: u64) {
-      if tag == TAG_MENU_CHANNEL && target == MenuTarget::Channel {
-         open_dashboard_for_channel(id).await;
+      if target != MenuTarget::Channel {
+         return;
+      }
+      match tag {
+         TAG_MENU_CHANNEL => open_dashboard_for_channel(id).await,
+         TAG_MENU_AUTO => open_auto_manager(Some(id)).await,
+         _ => {},
       }
    }
 
@@ -842,6 +1547,7 @@ impl Plugin for ChatSummaries {
             ActiveDialog::Dashboard(v) => v.root_tag == tag,
             ActiveDialog::Result { view, .. } => view.root_tag == tag,
             ActiveDialog::History { view, .. } => view.root_tag == tag,
+            ActiveDialog::Auto { view, .. } => view.root_tag == tag,
             ActiveDialog::None => false,
          });
          if matches_active {
@@ -933,6 +1639,14 @@ impl Plugin for ChatSummaries {
                      });
                   }
                });
+            }
+         },
+         TAG_DASH_FOOTER_AUTO => {
+            if matches!(event, UiEvent::Press) {
+               let ch = DASH_STATE
+                  .with_borrow(|st| st.as_ref().map(|s| s.channel_id))
+                  .or_else(|| current_place().channel);
+               open_auto_manager(ch).await;
             }
          },
          TAG_DASH_FOOTER_HISTORY => {
@@ -1112,6 +1826,155 @@ impl Plugin for ChatSummaries {
                });
                toast("Cleared history.");
                show_history(0);
+            }
+         },
+         t if (TAG_AUTO_SELECT_BASE..TAG_AUTO_SELECT_BASE + 20).contains(&t) => {
+            if matches!(event, UiEvent::Press) {
+               let idx = (t - TAG_AUTO_SELECT_BASE) as usize;
+               DIALOG.with_borrow_mut(|dlg| {
+                  if let ActiveDialog::Auto { view, state } = dlg
+                     && idx < state.entries.len()
+                  {
+                     state.selected = idx;
+                     if let Some(entry) = state.entries.get_mut(idx) {
+                        entry.buffered_count = AUTO_BUFFERS
+                           .with_borrow(|b| b.get(&entry.rule.channel_id).map_or(0, Vec::len));
+                     }
+                     refresh_auto_view(view, state);
+                  }
+               });
+            }
+         },
+         t if (TAG_AUTO_DEL_BASE..TAG_AUTO_DEL_BASE + 20).contains(&t) => {
+            if matches!(event, UiEvent::Press) {
+               let idx = (t - TAG_AUTO_DEL_BASE) as usize;
+               let removed_ch = DIALOG.with_borrow_mut(|dlg| {
+                  if let ActiveDialog::Auto { state, .. } = dlg
+                     && let Some(entry) = state.entries.get_mut(idx)
+                  {
+                     entry.rule.enabled = false;
+                     let _ = upsert_auto_rule(&entry.rule);
+                     return Some(entry.rule.channel_id);
+                  }
+                  None
+               });
+               if removed_ch.is_some() {
+                  open_auto_manager(None).await;
+               }
+            }
+         },
+         TAG_AUTO_ENABLE_TOGGLE => {
+            if let UiEvent::Toggled(on) = event {
+               let err_msg = DIALOG.with_borrow_mut(|dlg| {
+                  if let ActiveDialog::Auto { view, state } = dlg
+                     && let Some(entry) = state.current_mut()
+                  {
+                     entry.rule.enabled = on;
+                     if on {
+                        entry.rule.last_run_at = host::now();
+                     }
+                     match upsert_auto_rule(&entry.rule) {
+                        Ok(()) => {
+                           refresh_auto_view(view, state);
+                           None
+                        },
+                        Err(err) => {
+                           entry.rule.enabled = false;
+                           Some(err)
+                        },
+                     }
+                  } else {
+                     None
+                  }
+               });
+               if let Some(err) = err_msg {
+                  toast(&err);
+               }
+            }
+         },
+         TAG_AUTO_TRIGGER_SEG => {
+            if let UiEvent::Input(val) = event
+               && let Some(kind) = AutoTriggerKind::parse(&val)
+            {
+               DIALOG.with_borrow_mut(|dlg| {
+                  if let ActiveDialog::Auto { view, state } = dlg
+                     && let Some(entry) = state.current_mut()
+                  {
+                     entry.rule.trigger_kind = kind;
+                     let _ = upsert_auto_rule(&entry.rule);
+                     refresh_auto_view(view, state);
+                  }
+               });
+            }
+         },
+         TAG_AUTO_VALUE_SLIDER => {
+            if let UiEvent::Input(val) = event
+               && let Ok(num) = val.parse::<f32>()
+            {
+               DIALOG.with_borrow_mut(|dlg| {
+                  if let ActiveDialog::Auto { view, state } = dlg
+                     && let Some(entry) = state.current_mut()
+                  {
+                     match entry.rule.trigger_kind {
+                        AutoTriggerKind::Interval => {
+                           let hours = (num.round() as u64).clamp(1, 24);
+                           entry.rule.interval_minutes = hours * 60;
+                        },
+                        AutoTriggerKind::Messages => {
+                           let snapped = ((num / 50.0).round() as usize) * 50;
+                           entry.rule.message_threshold = snapped.clamp(100, 500);
+                        },
+                     }
+                     let _ = upsert_auto_rule(&entry.rule);
+                     update_auto_caption(view, state);
+                  }
+               });
+            }
+         },
+         TAG_AUTO_WEBHOOK_SEG => {
+            if let UiEvent::Input(val) = event {
+               DIALOG.with_borrow_mut(|dlg| {
+                  if let ActiveDialog::Auto { state, .. } = dlg
+                     && let Some(entry) = state.current_mut()
+                  {
+                     entry.rule.webhook_tab = if val == "off" {
+                        None
+                     } else {
+                        SummaryFormat::parse(&val)
+                     };
+                     let _ = upsert_auto_rule(&entry.rule);
+                  }
+               });
+            }
+         },
+         TAG_AUTO_RUN_NOW => {
+            if matches!(event, UiEvent::Press) {
+               let ch = DIALOG.with_borrow(|dlg| match dlg {
+                  ActiveDialog::Auto { state, .. } => state.current().map(|e| e.rule.channel_id),
+                  _ => None,
+               });
+               if let Some(ch_id) = ch {
+                  DIALOG.set(ActiveDialog::None);
+                  toast("Summarizing buffered messages…");
+                  run_auto_summary(ch_id).await;
+               }
+            }
+         },
+         TAG_AUTO_FOOTER_BACK => {
+            if matches!(event, UiEvent::Press) {
+               let ch = DIALOG.with_borrow(|dlg| match dlg {
+                  ActiveDialog::Auto { state, .. } => state.current().map(|e| e.rule.channel_id),
+                  _ => None,
+               })
+               .or_else(|| current_place().channel);
+               if let Some(ch) = ch {
+                  open_dashboard_for_channel(ch).await;
+               }
+            }
+         },
+         TAG_AUTO_FOOTER_DONE => {
+            if matches!(event, UiEvent::Press) {
+               DIALOG.set(ActiveDialog::None);
             }
          },
          _ => {},
