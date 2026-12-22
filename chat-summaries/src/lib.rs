@@ -38,7 +38,7 @@ use crate::api::{
    PluginSettings,
    TaggedLogContext,
    collect_channel_messages,
-   generate_with_auto_chunking,
+   generate_all_tabs_with_auto_chunking,
    get_channel_checkpoint,
    get_discord_locale,
    load_channel_metadata,
@@ -60,11 +60,11 @@ use crate::core::{
    json_escape,
    language_name,
    mentions_to_names,
+   parse_all_tabs_response,
    parse_topic,
    split_by_span,
    split_into_segments,
    time_range_bounds,
-   whole_span,
 };
 use crate::ui::{
    DashboardState,
@@ -75,29 +75,30 @@ use crate::ui::{
    TAG_DASH_FOOTER_CANCEL,
    TAG_DASH_FOOTER_HISTORY,
    TAG_DASH_FOOTER_RUN,
-   TAG_DASH_FORMAT_BTN_BASE,
-   TAG_DASH_FORMAT_SEG,
    TAG_DASH_MODE_BTN_BASE,
    TAG_DASH_MODE_SEG,
-   TAG_DASH_ROOT,
    TAG_DASH_VALUE_BTN_BASE,
    TAG_DASH_VALUE_SLIDER,
    TAG_HEADER_BTN,
    TAG_HIST_DEL_BASE,
    TAG_HIST_FOOTER_BACK,
    TAG_HIST_FOOTER_CLEAR,
-   TAG_HIST_OPEN_BASE,
-   TAG_HIST_ROOT,
+   TAG_HIST_FOOTER_COPY,
+   TAG_HIST_FOOTER_WEBHOOK,
+   TAG_HIST_SELECT_BASE,
+   TAG_HIST_VARIANT_TABS,
    TAG_MENU_CHANNEL,
-   TAG_RES_FOOTER_BACK,
    TAG_RES_FOOTER_COPY,
-   TAG_RES_ROOT,
-   clear_dashboard_progress,
+   TAG_RES_FOOTER_HISTORY,
+   TAG_RES_FOOTER_WEBHOOK,
+   TAG_RES_TABS,
    open_dashboard,
    open_history_dialog,
    open_result_dialog,
-   refresh_dashboard_footer,
    refresh_dashboard_scope,
+   replace_result_body,
+   select_history_item,
+   set_dashboard_busy,
    update_dashboard_caption,
    update_dashboard_progress,
 };
@@ -121,17 +122,19 @@ enum ActiveDialog {
    None,
    Dashboard(DashboardView),
    Result {
-      _view:  ResultView,
+      view:   ResultView,
       result: SummaryResult,
    },
-   History(#[allow(dead_code)] HistoryView),
+   History {
+      view:     HistoryView,
+      selected: usize,
+   },
 }
 
 struct PersistedPrefs {
    mode:          CollectMode,
    message_count: usize,
    time_hours:    u64,
-   format:        SummaryFormat,
 }
 
 impl Default for PersistedPrefs {
@@ -140,18 +143,27 @@ impl Default for PersistedPrefs {
          mode:          CollectMode::Count,
          message_count: 250,
          time_hours:    3,
-         format:        SummaryFormat::Topics,
       }
    }
 }
+
+const DIALOG_ROOT_TAG_BASE: u32 = 10_000;
 
 thread_local! {
    static REGS: RefCell<Registrations> = RefCell::new(Registrations::default());
    static DIALOG: RefCell<ActiveDialog> = const { RefCell::new(ActiveDialog::None) };
    static DASH_STATE: RefCell<Option<DashboardState>> = const { RefCell::new(None) };
    static HISTORY: RefCell<Vec<SummaryResult>> = const { RefCell::new(Vec::new()) };
+   static NEXT_ROOT_SEQ: Cell<u32> = const { Cell::new(0) };
    static BUSY: Cell<bool> = const { Cell::new(false) };
+   static WEBHOOK_BUSY: Cell<bool> = const { Cell::new(false) };
    static CANCELLED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn next_dialog_root_tag() -> u32 {
+   let seq = NEXT_ROOT_SEQ.get().wrapping_add(1) % 10_000;
+   NEXT_ROOT_SEQ.set(seq);
+   DIALOG_ROOT_TAG_BASE + seq
 }
 
 fn local_offset_sec(at_ms: u64) -> i32 {
@@ -175,18 +187,20 @@ fn set_busy(busy: bool) {
          let _ = hb.node.update(&header_button_component(busy));
       }
    });
+   let has_history = HISTORY.with_borrow(|h| !h.is_empty());
    DASH_STATE.with_borrow_mut(|st| {
       if let Some(s) = st {
          s.busy = busy;
+         s.has_history = has_history;
       }
    });
    DIALOG.with_borrow_mut(|dlg| {
       if let ActiveDialog::Dashboard(view) = dlg {
-         let has_history = HISTORY.with_borrow(|h| !h.is_empty());
-         refresh_dashboard_footer(view, busy, has_history);
-         if !busy {
-            clear_dashboard_progress(view);
-         }
+         DASH_STATE.with_borrow(|st| {
+            if let Some(s) = st {
+               set_dashboard_busy(view, s);
+            }
+         });
       }
    });
 }
@@ -254,12 +268,32 @@ fn load_history() -> Vec<SummaryResult> {
          })
          .unwrap_or_default();
 
+      let mut variants: Vec<(SummaryFormat, String)> = entry
+         .get("variants")
+         .map(|obj| {
+            obj.entries()
+               .into_iter()
+               .filter_map(|(k, v)| Some((SummaryFormat::parse(&k)?, v.text()?)))
+               .collect()
+         })
+         .unwrap_or_default();
+      variants.sort_by_key(|(f, _)| {
+         SummaryFormat::ALL
+            .iter()
+            .position(|x| x == f)
+            .unwrap_or(usize::MAX)
+      });
+      if variants.is_empty() && !summary.is_empty() {
+         variants.push((format, summary.clone()));
+      }
+
       out.push(SummaryResult {
          id,
          channel_id,
          channel_title,
          format,
          summary,
+         variants,
          message_count,
          first_ts,
          last_ts,
@@ -282,13 +316,19 @@ fn save_history(items: &[SummaryResult]) {
          .iter()
          .map(|(uid, n)| format!("\"{uid}\":{}", json_escape(n)))
          .collect();
+      let variants: Vec<String> = item
+         .variants
+         .iter()
+         .map(|(f, text)| format!("\"{}\":{}", f.as_str(), json_escape(text)))
+         .collect();
       out.push_str(&format!(
-         "{{\"id\":\"{}\",\"channelId\":\"{}\",\"channelTitle\":{},\"format\":{},\"summary\":{},\"messageCount\":{},\"firstTs\":{},\"lastTs\":{},\"createdAt\":{},\"names\":{{{}}}}}",
+         "{{\"id\":\"{}\",\"channelId\":\"{}\",\"channelTitle\":{},\"format\":{},\"summary\":{},\"variants\":{{{}}},\"messageCount\":{},\"firstTs\":{},\"lastTs\":{},\"createdAt\":{},\"names\":{{{}}}}}",
          item.id,
          item.channel_id,
          json_escape(&item.channel_title),
          json_escape(item.format.as_str()),
          json_escape(&item.summary),
+         variants.join(","),
          item.message_count,
          item.first_ts,
          item.last_ts,
@@ -308,25 +348,50 @@ fn push_history(item: SummaryResult) {
    });
 }
 
-fn show_history() {
+fn show_history(selected: usize) {
    let items = HISTORY.with_borrow(Clone::clone);
+   let sel = if items.is_empty() { 0 } else { selected.min(items.len() - 1) };
    let offset = local_offset_sec(host::now());
-   DIALOG.set(ActiveDialog::None);
-   match open_history_dialog(&items, offset) {
-      Ok(view) => DIALOG.set(ActiveDialog::History(view)),
+   let has_webhook = is_discord_webhook_url(&PluginSettings::load().webhook_url);
+   let root_tag = next_dialog_root_tag();
+   match open_history_dialog(root_tag, &items, sel, offset, has_webhook) {
+      Ok(view) => DIALOG.set(ActiveDialog::History {
+         view,
+         selected: sel,
+      }),
       Err(err) => toast(&format!("Could not open history: {err}")),
    }
 }
 
 fn show_result(result: SummaryResult, from_history: bool) {
    let offset = local_offset_sec(host::now());
-   DIALOG.set(ActiveDialog::None);
-   match open_result_dialog(&result, offset, from_history) {
-      Ok(view) => DIALOG.set(ActiveDialog::Result {
-         _view: view,
-         result,
-      }),
+   let has_webhook = is_discord_webhook_url(&PluginSettings::load().webhook_url);
+   let root_tag = next_dialog_root_tag();
+   match open_result_dialog(root_tag, &result, offset, from_history, has_webhook) {
+      Ok(view) => DIALOG.set(ActiveDialog::Result { view, result }),
       Err(err) => toast(&format!("Could not open summary: {err}")),
+   }
+}
+
+async fn send_result_to_webhook(result: &SummaryResult) {
+   if WEBHOOK_BUSY.replace(true) {
+      return;
+   }
+   let url = PluginSettings::load().webhook_url;
+   let title = format!("{} · {}", result.channel_title, result.format.label());
+   toast("Sending to webhook…");
+   let outcome = send_to_webhook(
+      &url,
+      &title,
+      &result.summary,
+      result.message_count,
+      |id| result.name_of(id),
+   )
+   .await;
+   WEBHOOK_BUSY.set(false);
+   match outcome {
+      Ok(()) => toast("Sent to webhook."),
+      Err(err) => notify("Webhook Error", Some(&err), false),
    }
 }
 
@@ -351,19 +416,15 @@ fn load_prefs() -> PersistedPrefs {
    } else if let Some(ti) = val.get("timeIndex").and_then(|v| v.unsigned()) {
       p.time_hours = TIME_RANGES[(ti as usize).min(TIME_RANGES.len() - 1)];
    }
-   if let Some(f) = val.get("format").and_then(|v| v.text()).and_then(|s| SummaryFormat::parse(&s)) {
-      p.format = f;
-   }
    p
 }
 
 fn save_prefs(st: &DashboardState) {
    let json = format!(
-      "{{\"mode\":{},\"messageCount\":{},\"timeHours\":{},\"format\":{}}}",
+      "{{\"mode\":{},\"messageCount\":{},\"timeHours\":{}}}",
       json_escape(st.mode.as_str()),
       st.message_count,
       st.time_hours,
-      json_escape(st.format.as_str()),
    );
    let _ = storage::set(PREFS_STORAGE_KEY, &json);
 }
@@ -410,7 +471,7 @@ fn define_plugin_settings() {
       SettingSpec {
          key:         "webhookUrl".to_owned(),
          title:       "Discord Webhook URL".to_owned(),
-         description: Some("When set, summaries are sent to this Discord webhook automatically.".to_owned()),
+         description: Some("Optional Discord webhook URL to enable the Send to Webhook button.".to_owned()),
          kind:        SettingKind::Secret(String::new()),
       },
       SettingSpec {
@@ -459,14 +520,13 @@ async fn open_dashboard_for_channel(channel_id: u64) {
       mode: prefs.mode,
       message_count: prefs.message_count,
       time_hours: prefs.time_hours,
-      format: prefs.format,
       busy: BUSY.get(),
       progress_value: 0.0,
       status_text: String::new(),
    };
 
-   DIALOG.set(ActiveDialog::None);
-   match open_dashboard(&state) {
+   let root_tag = next_dialog_root_tag();
+   match open_dashboard(root_tag, &state) {
       Ok(view) => {
          DASH_STATE.set(Some(state));
          DIALOG.set(ActiveDialog::Dashboard(view));
@@ -499,13 +559,7 @@ async fn resolve_target_language(cfg: &PluginSettings) -> String {
    }
 }
 
-async fn run_summary_flow(
-   channel_id: u64,
-   mode: CollectMode,
-   limit: usize,
-   hours: u64,
-   format: SummaryFormat,
-) {
+async fn run_summary_flow(channel_id: u64, mode: CollectMode, limit: usize, hours: u64) {
    if BUSY.get() {
       toast("Already summarizing.");
       return;
@@ -578,27 +632,19 @@ async fn run_summary_flow(
    };
 
    push_progress(0.55, "Preparing summary…");
-
    let meta = load_channel_metadata(channel_id, &messages).await;
    let language = resolve_target_language(&cfg).await;
    let now = host::now();
    let offset = local_offset_sec(now);
 
-   let segments = match format {
-      SummaryFormat::Time => {
-         if mode == CollectMode::Time {
-            split_into_segments(&messages, hours, now, offset)
-         } else {
-            split_by_span(&messages, offset)
-         }
-      },
-      SummaryFormat::Topics | SummaryFormat::Tldr | SummaryFormat::Decisions => {
-         whole_span(&messages, offset)
-      },
+   let segments = if mode == CollectMode::Time {
+      split_into_segments(&messages, hours, now, offset)
+   } else {
+      split_by_span(&messages, offset)
    };
 
    let mut tagged_ctx = TaggedLogContext::new(&meta);
-   let (chat_log, counted) = build_chat_log(&segments, &mut tagged_ctx, offset);
+   let (chat_log, counted, msg_refs) = build_chat_log(&segments, &mut tagged_ctx, offset);
    if counted == 0 || chat_log.trim().is_empty() {
       set_busy(false);
       toast("No readable conversation messages found.");
@@ -606,23 +652,21 @@ async fn run_summary_flow(
    }
 
    let model = cfg.active_model();
-   let generated = generate_with_auto_chunking(
+   let generated = generate_all_tabs_with_auto_chunking(
       &cfg.api_key,
       &model,
       &chat_log,
       &language,
       &cfg.custom_prompt,
-      format,
       || CANCELLED.get(),
       |frac, status| push_progress(frac, status),
    )
    .await;
 
-   set_busy(false);
-
-   let raw_summary = match generated {
-      Ok(s) => s,
+   let raw_all = match generated {
+      Ok(r) => r,
       Err(err) => {
+         set_busy(false);
          if err == "Cancelled." {
             toast("Cancelled.");
          } else {
@@ -632,9 +676,22 @@ async fn run_summary_flow(
       },
    };
 
-   let resolved_summary = tagged_ctx.people_tags.resolve(&raw_summary);
-   let (first_ts, last_ts) = time_range_bounds(&messages);
+   let raw_variants = parse_all_tabs_response(&raw_all);
+   let variants: Vec<(SummaryFormat, String)> = raw_variants
+      .into_iter()
+      .map(|(fmt, body)| {
+         let with_mentions = tagged_ctx.people_tags.resolve(&body);
+         let resolved = msg_refs.resolve(&with_mentions, meta.guild_id, channel_id);
+         (fmt, resolved)
+      })
+      .collect();
 
+   let (initial_fmt, initial_summary) = variants
+      .first()
+      .cloned()
+      .unwrap_or_else(|| (SummaryFormat::Topics, raw_all));
+
+   let (first_ts, last_ts) = time_range_bounds(&messages);
    if let Some(last_msg) = messages.last() {
       save_channel_checkpoint(channel_id, last_msg.id, host::now());
    }
@@ -663,8 +720,9 @@ async fn run_summary_flow(
       id: finished_at,
       channel_id,
       channel_title,
-      format,
-      summary: resolved_summary,
+      format: initial_fmt,
+      summary: initial_summary,
+      variants,
       message_count: messages.len(),
       first_ts,
       last_ts,
@@ -674,32 +732,9 @@ async fn run_summary_flow(
 
    push_history(result.clone());
 
-   // Auto-send to webhook immediately when configured
-   let webhook_url = cfg.webhook_url.trim();
-   if !webhook_url.is_empty() {
-      if is_discord_webhook_url(webhook_url) {
-         match send_to_webhook(
-            webhook_url,
-            &result.channel_title,
-            &result.summary,
-            result.message_count,
-            |id| result.name_of(id),
-         )
-         .await
-         {
-            Ok(()) => toast("Sent summary to webhook."),
-            Err(err) => notify("Webhook Error", Some(&err), false),
-         }
-      } else {
-         notify(
-            "Invalid Webhook URL",
-            Some("Webhook URL must be an official Discord webhook URL."),
-            false,
-         );
-      }
-   }
-
+   // Swap directly from Dashboard -> Result BEFORE clearing busy so Dashboard never flashes idle controls.
    show_result(result, false);
+   set_busy(false);
 }
 
 fn format_copy_text(result: &SummaryResult) -> String {
@@ -710,7 +745,7 @@ fn format_copy_text(result: &SummaryResult) -> String {
          if is_segment_header(line) {
             let clean = line.trim().trim_start_matches('🕒').trim();
             format!("\n**{clean}**")
-         } else if let Some(topic) = parse_topic(line) {
+         } else if let Some((topic, _)) = parse_topic(line) {
             let safe = mentions_to_names(&topic, |id| result.name_of(id));
             format!("\n### {safe}")
          } else {
@@ -802,10 +837,16 @@ impl Plugin for ChatSummaries {
          return;
       }
 
-      if matches!(event, UiEvent::Dismissed)
-         && matches!(tag, TAG_DASH_ROOT | TAG_RES_ROOT | TAG_HIST_ROOT)
-      {
-         DIALOG.set(ActiveDialog::None);
+      if matches!(event, UiEvent::Dismissed) {
+         let matches_active = DIALOG.with_borrow(|d| match d {
+            ActiveDialog::Dashboard(v) => v.root_tag == tag,
+            ActiveDialog::Result { view, .. } => view.root_tag == tag,
+            ActiveDialog::History { view, .. } => view.root_tag == tag,
+            ActiveDialog::None => false,
+         });
+         if matches_active {
+            DIALOG.set(ActiveDialog::None);
+         }
          return;
       }
 
@@ -894,38 +935,9 @@ impl Plugin for ChatSummaries {
                });
             }
          },
-         TAG_DASH_FORMAT_SEG => {
-            if let UiEvent::Input(val) = event
-               && let Some(fmt) = SummaryFormat::parse(&val)
-            {
-               DASH_STATE.with_borrow_mut(|st| {
-                  if let Some(s) = st {
-                     s.format = fmt;
-                     save_prefs(s);
-                  }
-               });
-            }
-         },
-         t if (TAG_DASH_FORMAT_BTN_BASE..TAG_DASH_FORMAT_BTN_BASE + 4).contains(&t) => {
-            if matches!(event, UiEvent::Press) {
-               let idx = (t - TAG_DASH_FORMAT_BTN_BASE) as usize;
-               if let Some(&fmt) = SummaryFormat::ALL.get(idx) {
-                  let ch = DASH_STATE.with_borrow_mut(|st| {
-                     st.as_mut().map(|s| {
-                        s.format = fmt;
-                        save_prefs(s);
-                        s.channel_id
-                     })
-                  });
-                  if let Some(ch) = ch {
-                     open_dashboard_for_channel(ch).await;
-                  }
-               }
-            }
-         },
          TAG_DASH_FOOTER_HISTORY => {
             if matches!(event, UiEvent::Press) {
-               show_history();
+               show_history(0);
             }
          },
          TAG_DASH_FOOTER_CANCEL => {
@@ -943,15 +955,38 @@ impl Plugin for ChatSummaries {
                      s.mode,
                      s.message_count.clamp(100, 2000),
                      s.time_hours.clamp(1, 24),
-                     s.format,
                   )
                   .await;
                }
             }
          },
-         TAG_RES_FOOTER_BACK => {
+         TAG_RES_TABS => {
+            if let UiEvent::Input(val) = event
+               && let Some(target) = SummaryFormat::parse(&val)
+            {
+               DIALOG.with_borrow_mut(|dlg| {
+                  if let ActiveDialog::Result { view, result } = dlg
+                     && result.select_variant(target)
+                  {
+                     replace_result_body(view, result);
+                  }
+               });
+            }
+         },
+         TAG_RES_FOOTER_HISTORY => {
             if matches!(event, UiEvent::Press) {
-               show_history();
+               show_history(0);
+            }
+         },
+         TAG_RES_FOOTER_WEBHOOK => {
+            if matches!(event, UiEvent::Press) {
+               let res = DIALOG.with_borrow(|d| match d {
+                  ActiveDialog::Result { result, .. } => Some(result.clone()),
+                  _ => None,
+               });
+               if let Some(r) = res {
+                  send_result_to_webhook(&r).await;
+               }
             }
          },
          TAG_RES_FOOTER_COPY => {
@@ -964,11 +999,44 @@ impl Plugin for ChatSummaries {
                });
             }
          },
-         t if (TAG_HIST_OPEN_BASE..TAG_HIST_OPEN_BASE + 20).contains(&t) => {
+         TAG_HIST_VARIANT_TABS => {
+            if let UiEvent::Input(val) = event
+               && let Some(fmt) = SummaryFormat::parse(&val)
+            {
+               let offset = local_offset_sec(host::now());
+               DIALOG.with_borrow_mut(|dlg| {
+                  if let ActiveDialog::History { view, selected } = dlg {
+                     let idx = *selected;
+                     HISTORY.with_borrow_mut(|items| {
+                        if let Some(item) = items.get_mut(idx)
+                           && item.select_variant(fmt)
+                        {
+                           save_history(items);
+                           select_history_item(view, items, idx, offset);
+                        }
+                     });
+                  }
+               });
+            }
+         },
+         t if (TAG_HIST_SELECT_BASE..TAG_HIST_SELECT_BASE + 20).contains(&t) => {
             if matches!(event, UiEvent::Press) {
-               let idx = (t - TAG_HIST_OPEN_BASE) as usize;
-               let item = HISTORY.with_borrow(|list| list.get(idx).cloned());
-               if let Some(it) = item {
+               let idx = (t - TAG_HIST_SELECT_BASE) as usize;
+               let offset = local_offset_sec(host::now());
+               let open_single = DIALOG.with_borrow_mut(|dlg| {
+                  if let ActiveDialog::History { view, selected } = dlg {
+                     if view.split {
+                        *selected = idx;
+                        HISTORY.with_borrow(|items| {
+                           select_history_item(view, items, idx, offset);
+                        });
+                        return None;
+                     }
+                     return HISTORY.with_borrow(|list| list.get(idx).cloned());
+                  }
+                  None
+               });
+               if let Some(it) = open_single {
                   show_result(it, true);
                }
             }
@@ -976,13 +1044,52 @@ impl Plugin for ChatSummaries {
          t if (TAG_HIST_DEL_BASE..TAG_HIST_DEL_BASE + 20).contains(&t) => {
             if matches!(event, UiEvent::Press) {
                let idx = (t - TAG_HIST_DEL_BASE) as usize;
+               let next_sel = DIALOG.with_borrow(|dlg| match dlg {
+                  ActiveDialog::History { selected, .. } => {
+                     if *selected > idx {
+                        *selected - 1
+                     } else {
+                        *selected
+                     }
+                  },
+                  _ => 0,
+               });
                HISTORY.with_borrow_mut(|list| {
                   if idx < list.len() {
                      list.remove(idx);
                      save_history(list);
                   }
                });
-               show_history();
+               show_history(next_sel);
+            }
+         },
+         TAG_HIST_FOOTER_WEBHOOK => {
+            if matches!(event, UiEvent::Press) {
+               let item = DIALOG.with_borrow(|dlg| match dlg {
+                  ActiveDialog::History { selected, .. } => {
+                     HISTORY.with_borrow(|list| list.get(*selected).cloned())
+                  },
+                  _ => None,
+               });
+               if let Some(it) = item {
+                  send_result_to_webhook(&it).await;
+               }
+            }
+         },
+         TAG_HIST_FOOTER_COPY => {
+            if matches!(event, UiEvent::Press) {
+               let sel = DIALOG.with_borrow(|dlg| match dlg {
+                  ActiveDialog::History { selected, .. } => Some(*selected),
+                  _ => None,
+               });
+               if let Some(idx) = sel {
+                  HISTORY.with_borrow(|list| {
+                     if let Some(item) = list.get(idx) {
+                        copy(&format_copy_text(item));
+                        toast("Copied summary.");
+                     }
+                  });
+               }
             }
          },
          TAG_HIST_FOOTER_BACK => {
@@ -1004,7 +1111,7 @@ impl Plugin for ChatSummaries {
                   save_history(list);
                });
                toast("Cleared history.");
-               show_history();
+               show_history(0);
             }
          },
          _ => {},

@@ -16,11 +16,10 @@ use crate::core::{
    MAX_SINGLE_PASS_CHARS,
    PAGE_SIZE,
    PeopleTags,
-   SummaryFormat,
    UNREAD_SAFETY_CAP,
+   build_all_tabs_merge_prompt,
+   build_all_tabs_prompt,
    build_chunk_notes_prompt,
-   build_merge_prompt,
-   build_prompt,
    format_webhook_description,
    is_conversation,
    is_discord_webhook_url,
@@ -1003,13 +1002,12 @@ pub async fn call_gemini(
    }
 }
 
-pub async fn generate_with_auto_chunking<C, F>(
+pub async fn generate_all_tabs_with_auto_chunking<C, F>(
    api_key: &str,
    model: &str,
    chat_log: &str,
    language: &str,
    custom_prompt: &str,
-   format: SummaryFormat,
    is_cancelled: C,
    mut on_status: F,
 ) -> Result<String, String>
@@ -1017,17 +1015,12 @@ where
    C: Fn() -> bool,
    F: FnMut(f32, &str),
 {
-   let max_tokens = match format {
-      SummaryFormat::Tldr => 500,
-      SummaryFormat::Decisions => 800,
-      SummaryFormat::Topics => 1100,
-      SummaryFormat::Time => 1200,
-   };
+   const ALL_TABS_MAX_TOKENS: u32 = 2000;
 
    if chat_log.len() <= MAX_SINGLE_PASS_CHARS {
       on_status(0.70, "Summarizing…");
-      let prompt = build_prompt(language, custom_prompt, format, chat_log);
-      return call_gemini(api_key, model, &prompt, max_tokens).await;
+      let prompt = build_all_tabs_prompt(language, custom_prompt, chat_log);
+      return call_gemini(api_key, model, &prompt, ALL_TABS_MAX_TOKENS).await;
    }
 
    let chunks = split_log_into_chunks(chat_log, CHUNK_TARGET_CHARS);
@@ -1053,8 +1046,8 @@ where
    }
    host::sleep(CHUNK_DELAY_MS).await;
    on_status(0.92, "Finalizing summary…");
-   let merge_prompt = build_merge_prompt(language, custom_prompt, format, &notes);
-   call_gemini(api_key, model, &merge_prompt, max_tokens).await
+   let merge_prompt = build_all_tabs_merge_prompt(language, custom_prompt, &notes);
+   call_gemini(api_key, model, &merge_prompt, ALL_TABS_MAX_TOKENS).await
 }
 
 pub async fn test_gemini_connection() -> Result<String, String> {

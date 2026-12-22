@@ -44,23 +44,26 @@ pub const TAG_DASH_MODE_SEG: u32 = 101;
 pub const TAG_DASH_MODE_BTN_BASE: u32 = 102; // 102..=105 (mobile fallback)
 pub const TAG_DASH_VALUE_SLIDER: u32 = 106;
 pub const TAG_DASH_VALUE_BTN_BASE: u32 = 107; // 107..=111 (mobile fallback)
-pub const TAG_DASH_FORMAT_SEG: u32 = 112;
-pub const TAG_DASH_FORMAT_BTN_BASE: u32 = 113; // 113..=116 (mobile fallback)
 pub const TAG_DASH_FOOTER_HISTORY: u32 = 119;
 pub const TAG_DASH_FOOTER_CANCEL: u32 = 120;
 pub const TAG_DASH_FOOTER_RUN: u32 = 121;
 
 // Result dialog tags
 pub const TAG_RES_ROOT: u32 = 200;
-pub const TAG_RES_FOOTER_BACK: u32 = 201;
-pub const TAG_RES_FOOTER_COPY: u32 = 202;
+pub const TAG_RES_TABS: u32 = 201;
+pub const TAG_RES_FOOTER_HISTORY: u32 = 202;
+pub const TAG_RES_FOOTER_WEBHOOK: u32 = 203;
+pub const TAG_RES_FOOTER_COPY: u32 = 204;
 
 // History dialog tags
 pub const TAG_HIST_ROOT: u32 = 300;
-pub const TAG_HIST_OPEN_BASE: u32 = 310; // 310..=329
+pub const TAG_HIST_VARIANT_TABS: u32 = 301;
+pub const TAG_HIST_SELECT_BASE: u32 = 310; // 310..=329
 pub const TAG_HIST_DEL_BASE: u32 = 340; // 340..=359
-pub const TAG_HIST_FOOTER_BACK: u32 = 390;
-pub const TAG_HIST_FOOTER_CLEAR: u32 = 391;
+pub const TAG_HIST_FOOTER_CLEAR: u32 = 390;
+pub const TAG_HIST_FOOTER_BACK: u32 = 391;
+pub const TAG_HIST_FOOTER_WEBHOOK: u32 = 392;
+pub const TAG_HIST_FOOTER_COPY: u32 = 393;
 
 #[derive(Clone, Debug)]
 pub struct DashboardState {
@@ -73,7 +76,6 @@ pub struct DashboardState {
    pub mode:              CollectMode,
    pub message_count:     usize,
    pub time_hours:        u64,
-   pub format:            SummaryFormat,
    pub busy:              bool,
    pub progress_value:    f32,
    pub status_text:       String,
@@ -86,6 +88,7 @@ pub struct SummaryResult {
    pub channel_title: String,
    pub format:        SummaryFormat,
    pub summary:       String,
+   pub variants:      Vec<(SummaryFormat, String)>,
    pub message_count: usize,
    pub first_ts:      u64,
    pub last_ts:       u64,
@@ -102,11 +105,23 @@ impl SummaryResult {
          .map(|(_, name)| name.clone())
          .unwrap_or_else(|| id.to_string())
    }
+
+   pub fn select_variant(&mut self, fmt: SummaryFormat) -> bool {
+      if let Some((_, text)) = self.variants.iter().find(|(f, _)| *f == fmt) {
+         self.format = fmt;
+         self.summary = text.clone();
+         return true;
+      }
+      false
+   }
 }
 
 pub struct DashboardView {
    pub _dialog:        Mounted,
-   pub value_slot:     Node,
+   pub root_tag:       u32,
+   pub controls_slot:  Node,
+   pub controls_inner: Option<Node>,
+   pub value_slot:     Option<Node>,
    pub value_inner:    Option<Node>,
    pub value_caption:  Option<Node>,
    pub progress_slot:  Node,
@@ -118,11 +133,20 @@ pub struct DashboardView {
 }
 
 pub struct ResultView {
-   pub _dialog: Mounted,
+   pub _dialog:   Mounted,
+   pub root_tag:  u32,
+   pub tabs:      Option<Node>,
+   pub body_slot: Node,
+   pub body_node: Option<Node>,
 }
 
 pub struct HistoryView {
-   pub _dialog: Mounted,
+   pub _dialog:     Mounted,
+   pub root_tag:    u32,
+   pub split:       bool,
+   pub row_buttons: Vec<Node>,
+   pub detail_slot: Option<Node>,
+   pub detail_node: Option<Node>,
 }
 
 fn col(gap: Space) -> Component {
@@ -339,8 +363,15 @@ fn populate_dashboard_footer(footer: &Node, old: &mut Vec<Node>, busy: bool, has
    }
 }
 
-pub fn open_dashboard(state: &DashboardState) -> Result<DashboardView, String> {
-   let root = Node::create(TAG_DASH_ROOT, &col(Space::Md)).map_err(|e| format!("{e:?}"))?;
+struct ControlsParts {
+   inner:         Node,
+   value_slot:    Node,
+   value_inner:   Option<Node>,
+   value_caption: Option<Node>,
+}
+
+fn build_dashboard_controls(state: &DashboardState) -> Result<ControlsParts, String> {
+   let wrap = Node::create(TAG_DASH_ROOT, &col(Space::Md)).map_err(|e| format!("{e:?}"))?;
 
    let mode_entries: Vec<SelectEntry> = CollectMode::ALL
       .iter()
@@ -357,7 +388,7 @@ pub fn open_dashboard(state: &DashboardState) -> Result<DashboardView, String> {
          selected: Some(state.mode.as_str().to_owned()),
       },
    ) {
-      root.insert(&seg, None);
+      wrap.insert(&seg, None);
    } else if let Ok(btn_row) = Node::create(TAG_DASH_ROOT, &row(Space::Xs, true)) {
       for (i, m) in CollectMode::ALL.iter().enumerate() {
          if let Some(b) = button_node(
@@ -366,12 +397,12 @@ pub fn open_dashboard(state: &DashboardState) -> Result<DashboardView, String> {
             None,
             if *m == state.mode { ButtonStyle::Primary } else { ButtonStyle::Pill },
             *m == state.mode,
-            state.busy,
+            false,
          ) {
             btn_row.insert(&b, None);
          }
       }
-      root.insert(&btn_row, None);
+      wrap.insert(&btn_row, None);
    }
 
    let value_slot = Node::create(TAG_DASH_ROOT, &col(Space::Xs)).map_err(|e| format!("{e:?}"))?;
@@ -382,42 +413,33 @@ pub fn open_dashboard(state: &DashboardState) -> Result<DashboardView, String> {
       },
       None => (None, None),
    };
-   root.insert(&value_slot, None);
+   wrap.insert(&value_slot, None);
 
-   if let Ok(div) = Node::create(TAG_DASH_ROOT, &Component::Divider) {
-      root.insert(&div, None);
-   }
+   Ok(ControlsParts {
+      inner: wrap,
+      value_slot,
+      value_inner,
+      value_caption,
+   })
+}
 
-   let fmt_entries: Vec<SelectEntry> = SummaryFormat::ALL
-      .iter()
-      .map(|f| SelectEntry {
-         value: f.as_str().to_owned(),
-         label: f.label().to_owned(),
-      })
-      .collect();
-   if let Ok(seg) = Node::create_segmented(
-      TAG_DASH_FORMAT_SEG,
-      &Select {
-         entries:  fmt_entries,
-         selected: Some(state.format.as_str().to_owned()),
-      },
-   ) {
-      root.insert(&seg, None);
-   } else if let Ok(btn_row) = Node::create(TAG_DASH_ROOT, &row(Space::Xs, true)) {
-      for (i, f) in SummaryFormat::ALL.iter().enumerate() {
-         if let Some(b) = button_node(
-            TAG_DASH_FORMAT_BTN_BASE + i as u32,
-            f.label(),
-            None,
-            if *f == state.format { ButtonStyle::Primary } else { ButtonStyle::Pill },
-            *f == state.format,
-            state.busy,
-         ) {
-            btn_row.insert(&b, None);
-         }
-      }
-      root.insert(&btn_row, None);
-   }
+pub fn open_dashboard(root_tag: u32, state: &DashboardState) -> Result<DashboardView, String> {
+   let root = Node::create(root_tag, &col(Space::Md)).map_err(|e| format!("{e:?}"))?;
+
+   let controls_slot = Node::create(TAG_DASH_ROOT, &col(Space::None)).map_err(|e| format!("{e:?}"))?;
+   let (controls_inner, value_slot, value_inner, value_caption) = if !state.busy {
+      let parts = build_dashboard_controls(state)?;
+      controls_slot.insert(&parts.inner, None);
+      (
+         Some(parts.inner),
+         Some(parts.value_slot),
+         parts.value_inner,
+         parts.value_caption,
+      )
+   } else {
+      (None, None, None, None)
+   };
+   root.insert(&controls_slot, None);
 
    let progress_slot = Node::create(TAG_DASH_ROOT, &col(Space::Xs)).map_err(|e| format!("{e:?}"))?;
    root.insert(&progress_slot, None);
@@ -439,6 +461,9 @@ pub fn open_dashboard(state: &DashboardState) -> Result<DashboardView, String> {
 
    let mut view = DashboardView {
       _dialog: dialog,
+      root_tag,
+      controls_slot,
+      controls_inner,
       value_slot,
       value_inner,
       value_caption,
@@ -455,13 +480,39 @@ pub fn open_dashboard(state: &DashboardState) -> Result<DashboardView, String> {
    Ok(view)
 }
 
+pub fn set_dashboard_busy(view: &mut DashboardView, state: &DashboardState) {
+   if state.busy {
+      if let Some(old) = view.controls_inner.take() {
+         view.controls_slot.remove(&old);
+      }
+      view.value_slot = None;
+      view.value_inner = None;
+      view.value_caption = None;
+   } else {
+      clear_dashboard_progress(view);
+      if view.controls_inner.is_none()
+         && let Ok(parts) = build_dashboard_controls(state)
+      {
+         view.controls_slot.insert(&parts.inner, None);
+         view.controls_inner = Some(parts.inner);
+         view.value_slot = Some(parts.value_slot);
+         view.value_inner = parts.value_inner;
+         view.value_caption = parts.value_caption;
+      }
+   }
+   populate_dashboard_footer(&view.footer, &mut view.footer_buttons, state.busy, state.has_history);
+}
+
 pub fn refresh_dashboard_scope(view: &mut DashboardView, state: &DashboardState) {
+   let Some(slot) = &view.value_slot else {
+      return;
+   };
    if let Some(old) = view.value_inner.take() {
-      view.value_slot.remove(&old);
+      slot.remove(&old);
    }
    view.value_caption = None;
    if let Some((next, cap)) = build_scope_control(state) {
-      view.value_slot.insert(&next, None);
+      slot.insert(&next, None);
       view.value_inner = Some(next);
       view.value_caption = cap;
    }
@@ -475,10 +526,6 @@ pub fn update_dashboard_caption(view: &DashboardView, state: &DashboardState) {
          color: None,
       }));
    }
-}
-
-pub fn refresh_dashboard_footer(view: &mut DashboardView, busy: bool, has_history: bool) {
-   populate_dashboard_footer(&view.footer, &mut view.footer_buttons, busy, has_history);
 }
 
 pub fn update_dashboard_progress(view: &mut DashboardView, value: f32, status: &str) {
@@ -499,10 +546,7 @@ pub fn update_dashboard_progress(view: &mut DashboardView, value: f32, status: &
    if let Some(old) = view.progress_inner.take() {
       view.progress_slot.remove(&old);
    }
-   if let Ok(wrap) = Node::create(TAG_DASH_ROOT, &col(Space::Xs)) {
-      if let Ok(div) = Node::create(TAG_DASH_ROOT, &Component::Divider) {
-         wrap.insert(&div, None);
-      }
+   if let Ok(wrap) = Node::create(TAG_DASH_ROOT, &col(Space::Sm)) {
       let bar = Node::create_progress(
          TAG_DASH_ROOT,
          &Progress {
@@ -533,23 +577,9 @@ pub fn clear_dashboard_progress(view: &mut DashboardView) {
    view.progress_label = None;
 }
 
-pub fn open_result_dialog(
-   result: &SummaryResult,
-   offset_sec: i32,
-   from_history: bool,
-) -> Result<ResultView, String> {
-   let root = Node::create(TAG_RES_ROOT, &col(Space::Sm)).map_err(|e| format!("{e:?}"))?;
-
-   let scroll = Node::create(
-      TAG_RES_ROOT,
-      &Component::Scroll(Scroll {
-         max_height: Some(500),
-         columns:    1,
-      }),
-   )
-   .map_err(|e| format!("{e:?}"))?;
-   let content = Node::create(TAG_RES_ROOT, &col(Space::Sm)).map_err(|e| format!("{e:?}"))?;
-
+/// Shared native Discord summary body builder (headings + jump links + clickable mentions).
+fn build_summary_content(tag: u32, result: &SummaryResult) -> Option<Node> {
+   let content = Node::create(tag, &col(Space::Sm)).ok()?;
    let mut current_section: Option<Node> = None;
    let mut has_any_block = false;
 
@@ -568,25 +598,25 @@ pub fn open_result_dialog(
       if is_segment_header(trimmed) {
          flush_section(&mut current_section, &content);
          if has_any_block
-            && let Ok(div) = Node::create(TAG_RES_ROOT, &Component::Divider)
+            && let Ok(div) = Node::create(tag, &Component::Divider)
          {
             content.insert(&div, None);
          }
          let clean_header = trimmed.trim_start_matches('🕒').trim();
-         if let Some(h) = text_node(TAG_RES_ROOT, clean_header, TextStyle::Label) {
+         if let Some(h) = text_node(tag, clean_header, TextStyle::Label) {
             content.insert(&h, None);
          }
          has_any_block = true;
-      } else if let Some(topic) = parse_topic(trimmed) {
+      } else if let Some((topic, _jump_url)) = parse_topic(trimmed) {
          flush_section(&mut current_section, &content);
          if has_any_block
-            && let Ok(div) = Node::create(TAG_RES_ROOT, &Component::Divider)
+            && let Ok(div) = Node::create(tag, &Component::Divider)
          {
             content.insert(&div, None);
          }
-         let section = Node::create(TAG_RES_ROOT, &col(Space::Xs)).map_err(|e| format!("{e:?}"))?;
+         let section = Node::create(tag, &col(Space::Xs)).ok()?;
          let safe_topic = mentions_to_names(&topic, |id| result.name_of(id));
-         if let Some(h) = text_node(TAG_RES_ROOT, &safe_topic, TextStyle::Heading) {
+         if let Some(h) = text_node(tag, &safe_topic, TextStyle::Heading) {
             section.insert(&h, None);
          }
          current_section = Some(section);
@@ -601,9 +631,9 @@ pub fn open_result_dialog(
             trimmed.to_owned()
          };
 
-         let line_node = Node::create_markup(TAG_RES_ROOT, &rendered).ok().or_else(|| {
+         let line_node = Node::create_markup(tag, &rendered).ok().or_else(|| {
             let fallback = mentions_to_names(&rendered, |id| result.name_of(id));
-            text_node(TAG_RES_ROOT, &fallback, TextStyle::Body)
+            text_node(tag, &fallback, TextStyle::Body)
          });
 
          if let Some(node) = line_node {
@@ -617,13 +647,81 @@ pub fn open_result_dialog(
       }
    }
    flush_section(&mut current_section, &content);
+   Some(content)
+}
 
-   scroll.insert(&content, None);
-   root.insert(&scroll, None);
+fn build_scrollable_result_body(result: &SummaryResult) -> Option<Node> {
+   let scroll = Node::create(
+      TAG_RES_ROOT,
+      &Component::Scroll(Scroll {
+         max_height: Some(460),
+         columns:    1,
+      }),
+   )
+   .ok()?;
+   if let Some(content) = build_summary_content(TAG_RES_ROOT, result) {
+      scroll.insert(&content, None);
+   }
+   Some(scroll)
+}
+
+fn variants_select(result: &SummaryResult) -> Select {
+   Select {
+      entries:  result
+         .variants
+         .iter()
+         .map(|(f, _)| SelectEntry {
+            value: f.as_str().to_owned(),
+            label: f.label().to_owned(),
+         })
+         .collect(),
+      selected: Some(result.format.as_str().to_owned()),
+   }
+}
+
+pub fn open_result_dialog(
+   root_tag: u32,
+   result: &SummaryResult,
+   offset_sec: i32,
+   from_history: bool,
+   has_webhook: bool,
+) -> Result<ResultView, String> {
+   let root = Node::create(root_tag, &col(Space::Sm)).map_err(|e| format!("{e:?}"))?;
+
+   let tabs = if result.variants.len() > 1 {
+      let select = variants_select(result);
+      let node = Node::create_tabs(TAG_RES_TABS, &select)
+         .or_else(|_| Node::create_segmented(TAG_RES_TABS, &select))
+         .ok();
+      if let Some(t) = &node {
+         root.insert(t, None);
+      }
+      node
+   } else {
+      None
+   };
+
+   let body_slot = Node::create(TAG_RES_ROOT, &col(Space::Xs)).map_err(|e| format!("{e:?}"))?;
+   let body_node = build_scrollable_result_body(result);
+   if let Some(b) = &body_node {
+      body_slot.insert(b, None);
+   }
+   root.insert(&body_slot, None);
 
    let footer = Node::create(TAG_RES_ROOT, &row(Space::Sm, false)).map_err(|e| format!("{e:?}"))?;
-   if from_history
-      && let Some(b) = button_node(TAG_RES_FOOTER_BACK, "Back", None, ButtonStyle::Secondary, false, false)
+   let nav_label = if from_history { "Back" } else { "History" };
+   if let Some(b) = button_node(TAG_RES_FOOTER_HISTORY, nav_label, None, ButtonStyle::Ghost, false, false) {
+      footer.insert(&b, None);
+   }
+   if has_webhook
+      && let Some(b) = button_node(
+         TAG_RES_FOOTER_WEBHOOK,
+         "Send to Webhook",
+         None,
+         ButtonStyle::Secondary,
+         false,
+         false,
+      )
    {
       footer.insert(&b, None);
    }
@@ -633,14 +731,13 @@ pub fn open_result_dialog(
 
    let subtitle = if result.first_ts > 0 && result.last_ts > 0 {
       format!(
-         "{} · {} messages · {}–{}",
-         result.format.label(),
+         "{} messages · {}–{}",
          result.message_count,
          format_clock(result.first_ts, offset_sec),
          format_clock(result.last_ts, offset_sec)
       )
    } else {
-      format!("{} · {} messages", result.format.label(), result.message_count)
+      format!("{} messages", result.message_count)
    };
 
    let dialog = open_dialog(
@@ -654,17 +751,179 @@ pub fn open_result_dialog(
    )
    .map_err(|e| format!("{e:?}"))?;
 
-   Ok(ResultView { _dialog: dialog })
+   Ok(ResultView {
+      _dialog: dialog,
+      root_tag,
+      tabs,
+      body_slot,
+      body_node,
+   })
 }
 
-pub fn open_history_dialog(items: &[SummaryResult], offset_sec: i32) -> Result<HistoryView, String> {
-   let root = Node::create(TAG_HIST_ROOT, &col(Space::Sm)).map_err(|e| format!("{e:?}"))?;
+pub fn replace_result_body(view: &mut ResultView, result: &SummaryResult) {
+   if let Some(tabs) = &view.tabs {
+      let sel = variants_select(result);
+      let _ = tabs.update_tabs(&sel).or_else(|_| tabs.update_segmented(&sel));
+   }
+   if let Some(old) = view.body_node.take() {
+      view.body_slot.remove(&old);
+   }
+   if let Some(next) = build_scrollable_result_body(result) {
+      view.body_slot.insert(&next, None);
+      view.body_node = Some(next);
+   }
+}
+
+fn build_history_detail(item: &SummaryResult, offset_sec: i32) -> Option<Node> {
+   let wrap = Node::create(TAG_HIST_ROOT, &col(Space::Sm)).ok()?;
+   let header = Node::create(TAG_HIST_ROOT, &col(Space::None)).ok()?;
+   if let Some(h) = text_node(TAG_HIST_ROOT, &item.channel_title, TextStyle::Heading) {
+      header.insert(&h, None);
+   }
+   let meta = if item.first_ts > 0 && item.last_ts > 0 {
+      format!(
+         "{} messages · {}–{} · {}",
+         item.message_count,
+         format_clock(item.first_ts, offset_sec),
+         format_clock(item.last_ts, offset_sec),
+         format_short_datetime(item.created_at, offset_sec)
+      )
+   } else {
+      format!(
+         "{} messages · {}",
+         item.message_count,
+         format_short_datetime(item.created_at, offset_sec)
+      )
+   };
+   if let Some(m) = text_node(TAG_HIST_ROOT, &meta, TextStyle::Muted) {
+      header.insert(&m, None);
+   }
+   wrap.insert(&header, None);
+
+   if item.variants.len() > 1 {
+      let select = Select {
+         entries:  item
+            .variants
+            .iter()
+            .map(|(f, _)| SelectEntry {
+               value: f.as_str().to_owned(),
+               label: f.label().to_owned(),
+            })
+            .collect(),
+         selected: Some(item.format.as_str().to_owned()),
+      };
+      if let Ok(tabs) = Node::create_tabs(TAG_HIST_VARIANT_TABS, &select)
+         .or_else(|_| Node::create_segmented(TAG_HIST_VARIANT_TABS, &select))
+      {
+         wrap.insert(&tabs, None);
+      }
+   }
+
+   if let Ok(div) = Node::create(TAG_HIST_ROOT, &Component::Divider) {
+      wrap.insert(&div, None);
+   }
+   if let Some(content) = build_summary_content(TAG_HIST_ROOT, item) {
+      wrap.insert(&content, None);
+   }
+   Some(wrap)
+}
+
+fn clip_label(text: &str, max_width: usize) -> String {
+   let char_width = |c: char| if c.is_ascii() { 1 } else { 2 };
+   let total: usize = text.chars().map(char_width).sum();
+   if total <= max_width {
+      return text.to_owned();
+   }
+   let mut out = String::new();
+   let mut used = 0usize;
+   let budget = max_width.saturating_sub(1);
+   for ch in text.chars() {
+      let w = char_width(ch);
+      if used + w > budget {
+         break;
+      }
+      out.push(ch);
+      used += w;
+   }
+   out.push('…');
+   out
+}
+
+fn history_row_button(item: &SummaryResult, offset_sec: i32, active: bool) -> Component {
+   let name = clip_label(&item.channel_title, 14);
+   Component::Button(Button {
+      label:    format!("{name} · {}", format_short_datetime(item.created_at, offset_sec)),
+      icon:     None,
+      style:    ButtonStyle::Ghost,
+      active,
+      disabled: false,
+   })
+}
+
+pub fn open_history_dialog(
+   root_tag: u32,
+   items: &[SummaryResult],
+   selected: usize,
+   offset_sec: i32,
+   has_webhook: bool,
+) -> Result<HistoryView, String> {
+   let root = Node::create(root_tag, &col(Space::Sm)).map_err(|e| format!("{e:?}"))?;
+   let mut row_buttons = Vec::new();
+   let mut detail_slot = None;
+   let mut detail_node = None;
+   let mut split = false;
 
    if items.is_empty() {
       if let Some(t) = text_node(TAG_HIST_ROOT, "No saved summaries yet.", TextStyle::Muted) {
          root.insert(&t, None);
       }
+   } else if let Ok(panes) = Node::create_panes(TAG_HIST_ROOT, 240, 460) {
+      // Desktop native 2-column split view
+      split = true;
+      let sel_idx = selected.min(items.len() - 1);
+      let left = Node::create(TAG_HIST_ROOT, &col(Space::Xs)).map_err(|e| format!("{e:?}"))?;
+
+      for (i, item) in items.iter().take(20).enumerate() {
+         let active = i == sel_idx;
+         let btn = Node::create(
+            TAG_HIST_SELECT_BASE + i as u32,
+            &history_row_button(item, offset_sec, active),
+         )
+         .map_err(|e| format!("{e:?}"))?;
+
+         if let Ok(ctx_menu) = Node::create_context_menu(TAG_HIST_ROOT) {
+            ctx_menu.insert(&btn, None);
+            if let Some(del) = button_node(
+               TAG_HIST_DEL_BASE + i as u32,
+               "Delete",
+               Some("Trash"),
+               ButtonStyle::Danger,
+               false,
+               false,
+            ) {
+               ctx_menu.insert(&del, None);
+            }
+            left.insert(&ctx_menu, None);
+         } else {
+            left.insert(&btn, None);
+         }
+         row_buttons.push(btn);
+      }
+
+      let right = Node::create(TAG_HIST_ROOT, &col(Space::Sm)).map_err(|e| format!("{e:?}"))?;
+      let initial_detail = build_history_detail(&items[sel_idx], offset_sec);
+      if let Some(d) = &initial_detail {
+         right.insert(d, None);
+      }
+
+      panes.insert(&left, None);
+      panes.insert(&right, None);
+      root.insert(&panes, None);
+
+      detail_slot = Some(right);
+      detail_node = initial_detail;
    } else {
+      // Phone single-column fallback
       let scroll = Node::create(
          TAG_HIST_ROOT,
          &Component::Scroll(Scroll {
@@ -674,17 +933,15 @@ pub fn open_history_dialog(items: &[SummaryResult], offset_sec: i32) -> Result<H
       )
       .map_err(|e| format!("{e:?}"))?;
       let list = Node::create(TAG_HIST_ROOT, &col(Space::Xs)).map_err(|e| format!("{e:?}"))?;
-
       for (i, item) in items.iter().take(20).enumerate() {
          if i > 0
             && let Ok(div) = Node::create(TAG_HIST_ROOT, &Component::Divider)
          {
             list.insert(&div, None);
          }
-
-         let info = Node::create(TAG_HIST_ROOT, &col(Space::None)).map_err(|e| format!("{e:?}"))?;
-         if let Some(title) = text_node(TAG_HIST_ROOT, &item.channel_title, TextStyle::Heading) {
-            info.insert(&title, None);
+         let row_col = Node::create(TAG_HIST_ROOT, &col(Space::Xs)).map_err(|e| format!("{e:?}"))?;
+         if let Some(h) = text_node(TAG_HIST_ROOT, &item.channel_title, TextStyle::Heading) {
+            row_col.insert(&h, None);
          }
          let meta = format!(
             "{} · {} messages · {}",
@@ -692,20 +949,19 @@ pub fn open_history_dialog(items: &[SummaryResult], offset_sec: i32) -> Result<H
             item.message_count,
             format_short_datetime(item.created_at, offset_sec)
          );
-         if let Some(sub) = text_node(TAG_HIST_ROOT, &meta, TextStyle::Muted) {
-            info.insert(&sub, None);
+         if let Some(m) = text_node(TAG_HIST_ROOT, &meta, TextStyle::Muted) {
+            row_col.insert(&m, None);
          }
-
-         let controls = Node::create(TAG_HIST_ROOT, &row(Space::Xs, false)).map_err(|e| format!("{e:?}"))?;
+         let actions = Node::create(TAG_HIST_ROOT, &row(Space::Xs, false)).map_err(|e| format!("{e:?}"))?;
          if let Some(open_btn) = button_node(
-            TAG_HIST_OPEN_BASE + i as u32,
+            TAG_HIST_SELECT_BASE + i as u32,
             "Open",
             None,
             ButtonStyle::Secondary,
             false,
             false,
          ) {
-            controls.insert(&open_btn, None);
+            actions.insert(&open_btn, None);
          }
          if let Some(del_btn) = button_node(
             TAG_HIST_DEL_BASE + i as u32,
@@ -715,21 +971,11 @@ pub fn open_history_dialog(items: &[SummaryResult], offset_sec: i32) -> Result<H
             false,
             false,
          ) {
-            controls.insert(&del_btn, None);
+            actions.insert(&del_btn, None);
          }
-
-         // Native Discord hover-reveal row on Desktop; clean stacked fallback on phones
-         if let Ok(hover_row) = Node::create_hover_row(TAG_HIST_ROOT) {
-            hover_row.insert(&info, None);
-            hover_row.insert(&controls, None);
-            list.insert(&hover_row, None);
-         } else if let Ok(fallback) = Node::create(TAG_HIST_ROOT, &col(Space::Xs)) {
-            fallback.insert(&info, None);
-            fallback.insert(&controls, None);
-            list.insert(&fallback, None);
-         }
+         row_col.insert(&actions, None);
+         list.insert(&row_col, None);
       }
-
       scroll.insert(&list, None);
       root.insert(&scroll, None);
    }
@@ -740,7 +986,27 @@ pub fn open_history_dialog(items: &[SummaryResult], offset_sec: i32) -> Result<H
    {
       footer.insert(&b, None);
    }
-   if let Some(b) = button_node(TAG_HIST_FOOTER_BACK, "Back", None, ButtonStyle::Secondary, false, false) {
+   if let Some(b) = button_node(TAG_HIST_FOOTER_BACK, "Back", None, ButtonStyle::Ghost, false, false) {
+      footer.insert(&b, None);
+   }
+   if split
+      && !items.is_empty()
+      && has_webhook
+      && let Some(b) = button_node(
+         TAG_HIST_FOOTER_WEBHOOK,
+         "Send to Webhook",
+         None,
+         ButtonStyle::Secondary,
+         false,
+         false,
+      )
+   {
+      footer.insert(&b, None);
+   }
+   if split
+      && !items.is_empty()
+      && let Some(b) = button_node(TAG_HIST_FOOTER_COPY, "Copy", None, ButtonStyle::Primary, false, false)
+   {
       footer.insert(&b, None);
    }
 
@@ -748,12 +1014,45 @@ pub fn open_history_dialog(items: &[SummaryResult], offset_sec: i32) -> Result<H
       &Dialog {
          title:    "History".to_owned(),
          subtitle: Some("Recent summaries saved locally".to_owned()),
-         size:     DialogSize::Medium,
+         size:     if split { DialogSize::Large } else { DialogSize::Medium },
       },
       &root,
       Some(&footer),
    )
    .map_err(|e| format!("{e:?}"))?;
 
-   Ok(HistoryView { _dialog: dialog })
+   Ok(HistoryView {
+      _dialog: dialog,
+      root_tag,
+      split,
+      row_buttons,
+      detail_slot,
+      detail_node,
+   })
+}
+
+pub fn select_history_item(
+   view: &mut HistoryView,
+   items: &[SummaryResult],
+   selected: usize,
+   offset_sec: i32,
+) {
+   if !view.split || items.is_empty() {
+      return;
+   }
+   let sel_idx = selected.min(items.len() - 1);
+   for (i, btn) in view.row_buttons.iter().enumerate() {
+      if let Some(item) = items.get(i) {
+         let _ = btn.update(&history_row_button(item, offset_sec, i == sel_idx));
+      }
+   }
+   if let Some(slot) = &view.detail_slot {
+      if let Some(old) = view.detail_node.take() {
+         slot.remove(&old);
+      }
+      if let Some(next) = build_history_detail(&items[sel_idx], offset_sec) {
+         slot.insert(&next, None);
+         view.detail_node = Some(next);
+      }
+   }
 }

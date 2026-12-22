@@ -13,7 +13,7 @@ Summarize Discord channels in seconds using Gemini AI, built natively for [Sunbi
 
 1. Open **Sunbird Settings → Plugins → Chat Summaries**.
 2. Paste your **Gemini API Key** (free key available at [Google AI Studio](https://aistudio.google.com)).
-3. *(Optional)* Change the **Language** (defaults to your Discord language), set a **Discord Webhook URL** to auto-post summaries, or add a **Custom Prompt**.
+3. *(Optional)* Change the **Language** (defaults to your Discord language), set a **Discord Webhook URL** to send summaries to a channel, or add a **Custom Prompt**.
 
 ## Usage
 
@@ -23,5 +23,4 @@ Summarize Discord channels in seconds using Gemini AI, built natively for [Sunbi
   - **Time**: Last 1 – 24 hours
   - **Unread**: Messages since your last read marker
   - **New**: Messages since your last summary in that channel
-- Pick a summary style: **Topics**, **Time**, **TL;DR**, or **Decisions**.
-- Click **Summarize**. Mentions in the summary are clickable, recent summaries are saved in **History**, and if a Discord Webhook URL is set, it's sent automatically.
+- Click **Summarize** to generate **Topics**, **Time**, **TL;DR**, and **Decisions** tabs at once. Mentions are clickable, recent summaries are saved in **History**, and you can send any tab to your Discord webhook.
