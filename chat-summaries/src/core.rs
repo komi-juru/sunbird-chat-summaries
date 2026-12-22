@@ -1389,9 +1389,24 @@ pub fn is_discord_webhook_url(url: &str) -> bool {
       && !trimmed.bytes().any(|b| b.is_ascii_whitespace())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebhookMentionStyle {
+   Mentions,
+   Bold,
+}
+
+impl WebhookMentionStyle {
+   pub fn parse(value: &str) -> Self {
+      match value {
+         "bold" => Self::Bold,
+         _ => Self::Mentions,
+      }
+   }
+}
+
 pub fn format_webhook_description<F: Fn(u64) -> String>(
    summary: &str,
-   message_count: usize,
+   mention_style: WebhookMentionStyle,
    name_of: F,
 ) -> String {
    let body = summary
@@ -1407,13 +1422,16 @@ pub fn format_webhook_description<F: Fn(u64) -> String>(
                None => format!("\n### {safe_topic}"),
             }
          } else {
-            line.to_owned()
+            match mention_style {
+               WebhookMentionStyle::Mentions => line.to_owned(),
+               WebhookMentionStyle::Bold => mentions_to_names(line, |id| format!("**{}**", name_of(id))),
+            }
          }
       })
       .collect::<Vec<_>>()
       .join("\n");
 
-   let mut text = format!("**{message_count} messages**\n{body}");
+   let mut text = body.trim().to_owned();
    if text.chars().count() <= EMBED_DESCRIPTION_LIMIT {
       return text;
    }
@@ -1564,12 +1582,17 @@ mod tests {
    #[test]
    fn webhook_description_uses_native_headings_and_caps_length() {
       let big = (0..120)
-         .map(|i| format!("■ [Topic {i}]\n- Detail line {i} with plenty of words to overflow 4096 chars."))
+         .map(|i| format!("■ [Topic {i}]\n- <@42> detail line {i} with plenty of words to overflow 4096 chars."))
          .collect::<Vec<_>>()
          .join("\n");
-      let desc = format_webhook_description(&big, 120, |id| format!("User{id}"));
-      assert!(desc.contains("### Topic 0"));
-      assert!(desc.chars().count() <= EMBED_DESCRIPTION_LIMIT);
+      let desc_bold = format_webhook_description(&big, WebhookMentionStyle::Bold, |id| format!("User{id}"));
+      assert!(desc_bold.starts_with("### Topic 0"));
+      assert!(desc_bold.contains("**User42**"));
+      assert!(!desc_bold.contains("<@42>"));
+      assert!(desc_bold.chars().count() <= EMBED_DESCRIPTION_LIMIT);
+
+      let desc_mention = format_webhook_description(&big, WebhookMentionStyle::Mentions, |id| format!("User{id}"));
+      assert!(desc_mention.contains("<@42>"));
    }
 
    #[test]

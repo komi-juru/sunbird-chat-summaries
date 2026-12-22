@@ -798,12 +798,17 @@ async fn run_auto_summary(channel_id: u64) {
       && is_discord_webhook_url(&cfg.webhook_url)
    {
       let _ = result.select_variant(wh_fmt);
+      let author = (!result.guild_name.is_empty() && result.guild_name != "Direct Messages")
+         .then_some(result.guild_name.as_str());
       let title = format!("{} · {}", result.channel_title, result.format.label());
+      let footer = webhook_footer_text(&result, offset);
       if let Err(err) = send_to_webhook(
          &cfg.webhook_url,
+         author,
          &title,
          &result.summary,
-         result.message_count,
+         &footer,
+         cfg.webhook_mentions,
          |id| result.name_of(id),
       )
       .await
@@ -1024,18 +1029,37 @@ fn show_result(result: SummaryResult, from_history: bool) {
    }
 }
 
+fn webhook_footer_text(result: &SummaryResult, offset_sec: i32) -> String {
+   if result.first_ts > 0 && result.last_ts > 0 {
+      format!(
+         "{} messages · {}–{}",
+         result.message_count,
+         format_clock(result.first_ts, offset_sec),
+         format_clock(result.last_ts, offset_sec)
+      )
+   } else {
+      format!("{} messages", result.message_count)
+   }
+}
+
 async fn send_result_to_webhook(result: &SummaryResult) {
    if WEBHOOK_BUSY.replace(true) {
       return;
    }
-   let url = PluginSettings::load().webhook_url;
+   let cfg = PluginSettings::load();
+   let author = (!result.guild_name.is_empty() && result.guild_name != "Direct Messages")
+      .then_some(result.guild_name.as_str());
    let title = format!("{} · {}", result.channel_title, result.format.label());
+   let offset = local_offset_sec(result.created_at);
+   let footer = webhook_footer_text(result, offset);
    toast("Sending to webhook…");
    let outcome = send_to_webhook(
-      &url,
+      &cfg.webhook_url,
+      author,
       &title,
       &result.summary,
-      result.message_count,
+      &footer,
+      cfg.webhook_mentions,
       |id| result.name_of(id),
    )
    .await;
@@ -1126,6 +1150,18 @@ fn define_plugin_settings() {
          kind:        SettingKind::Secret(String::new()),
       },
       SettingSpec {
+         key:         "webhookMentions".to_owned(),
+         title:       "Webhook User Format".to_owned(),
+         description: Some("How user names appear in Discord webhook embeds.".to_owned()),
+         kind:        SettingKind::Select(SettingSelect {
+            options: vec![
+               SettingChoice { value: "mentions".to_owned(), label: "Mentions (@user)".to_owned() },
+               SettingChoice { value: "bold".to_owned(), label: "Bold names (**name**)".to_owned() },
+            ],
+            default: "mentions".to_owned(),
+         }),
+      },
+      SettingSpec {
          key:         "customPrompt".to_owned(),
          title:       "Custom Prompt".to_owned(),
          description: Some("Optional extra instructions applied to summaries.".to_owned()),
@@ -1134,7 +1170,7 @@ fn define_plugin_settings() {
       SettingSpec {
          key:         "manageAuto".to_owned(),
          title:       "Manage Auto-Summarize Channels".to_owned(),
-         description: Some("Configure automatic live-buffer summaries per channel.".to_owned()),
+         description: Some("Configure automatic summaries per channel.".to_owned()),
          kind:        SettingKind::Button(Some(Icon::Mana("PaperClock".to_owned()))),
       },
    ];

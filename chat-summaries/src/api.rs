@@ -17,6 +17,7 @@ use crate::core::{
    PAGE_SIZE,
    PeopleTags,
    UNREAD_SAFETY_CAP,
+   WebhookMentionStyle,
    build_all_tabs_merge_prompt,
    build_all_tabs_prompt,
    build_chunk_notes_prompt,
@@ -47,21 +48,23 @@ const CHECKPOINTS_STORAGE_KEY: &str = "channelCheckpoints";
 
 #[derive(Clone, Debug)]
 pub struct PluginSettings {
-   pub api_key:       String,
-   pub api_model:     String,
-   pub language:      String,
-   pub webhook_url:   String,
-   pub custom_prompt: String,
+   pub api_key:          String,
+   pub api_model:        String,
+   pub language:         String,
+   pub webhook_url:      String,
+   pub webhook_mentions: WebhookMentionStyle,
+   pub custom_prompt:    String,
 }
 
 impl PluginSettings {
    pub fn load() -> Self {
       Self {
-         api_key:       get_text("apiKey"),
-         api_model:     get_text("apiModel"),
-         language:      get_text_or("language", "auto"),
-         webhook_url:   get_text("webhookUrl"),
-         custom_prompt: get_text("customPrompt"),
+         api_key:          get_text("apiKey"),
+         api_model:        get_text("apiModel"),
+         language:         get_text_or("language", "auto"),
+         webhook_url:      get_text("webhookUrl"),
+         webhook_mentions: WebhookMentionStyle::parse(&get_text_or("webhookMentions", "mentions")),
+         custom_prompt:    get_text("customPrompt"),
       }
    }
 
@@ -1061,9 +1064,11 @@ pub async fn test_gemini_connection() -> Result<String, String> {
 
 pub async fn send_to_webhook<F: Fn(u64) -> String>(
    webhook_url: &str,
-   channel_title: &str,
+   author: Option<&str>,
+   title: &str,
    summary: &str,
-   message_count: usize,
+   footer: &str,
+   mention_style: WebhookMentionStyle,
    name_of: F,
 ) -> Result<(), String> {
    let url = webhook_url.trim();
@@ -1074,10 +1079,19 @@ pub async fn send_to_webhook<F: Fn(u64) -> String>(
       return Err("Webhook URL must be an official Discord webhook URL.".to_owned());
    }
 
-   let description = format_webhook_description(summary, message_count, name_of);
+   let description = format_webhook_description(summary, mention_style, name_of);
+   let author_field = match author.map(str::trim).filter(|s| !s.is_empty()) {
+      Some(name) => format!("\"author\":{{\"name\":{}}},", json_escape(name)),
+      None => String::new(),
+   };
+   let footer_field = if !footer.trim().is_empty() {
+      format!(",\"footer\":{{\"text\":{}}}", json_escape(footer))
+   } else {
+      String::new()
+   };
    let body = format!(
-      "{{\"embeds\":[{{\"title\":{},\"description\":{},\"color\":5793266}}]}}",
-      json_escape(channel_title),
+      "{{\"embeds\":[{{{author_field}\"title\":{},\"description\":{},\"color\":5793266{footer_field}}}]}}",
+      json_escape(title),
       json_escape(&description)
    );
 
