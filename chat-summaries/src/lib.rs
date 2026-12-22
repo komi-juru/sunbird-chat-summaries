@@ -1,0 +1,787 @@
+mod api;
+mod core;
+mod ui;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+use exports::sunbird::plugin::ui_handler::Event as UiEvent;
+use sunbird::plugin::{
+   host,
+   json::Value as JsonValue,
+   log::{self, Level},
+   settings::{self, Choice as SettingChoice, Kind as SettingKind, Select as SettingSelect, Spec as SettingSpec},
+   storage,
+   types::{Icon, Place},
+   ui::{
+      Action,
+      Button,
+      ButtonStyle,
+      Choice as UiChoice,
+      Component,
+      MenuTarget,
+      MessageAction,
+      Mounted,
+      Node,
+      add_menu_action,
+      copy,
+      current_place,
+      mount,
+      notify,
+      toast,
+   },
+};
+use sunbird_sdk::Slot;
+
+use crate::api::{
+   CollectParams,
+   PluginSettings,
+   TaggedLogContext,
+   collect_channel_messages,
+   generate_with_auto_chunking,
+   get_channel_checkpoint,
+   get_discord_locale,
+   load_channel_metadata,
+   read_channel_unread_state,
+   save_channel_checkpoint,
+   send_to_webhook,
+   test_gemini_connection,
+};
+use crate::core::{
+   CollectMode,
+   DEFAULT_GEMINI_MODEL,
+   MESSAGE_COUNTS,
+   SummaryFormat,
+   TIME_RANGES,
+   build_chat_log,
+   format_clock,
+   is_discord_webhook_url,
+   json_escape,
+   language_name,
+   mentions_to_names,
+   parse_topic,
+   split_by_span,
+   split_into_segments,
+   time_range_bounds,
+   whole_span,
+};
+use crate::ui::{
+   DashboardState,
+   DashboardView,
+   ResultView,
+   SummaryResult,
+   TAG_DASH_FOOTER_CANCEL,
+   TAG_DASH_FOOTER_RUN,
+   TAG_DASH_FORMAT_BTN_BASE,
+   TAG_DASH_FORMAT_SEG,
+   TAG_DASH_MODE_BTN_BASE,
+   TAG_DASH_MODE_SEG,
+   TAG_DASH_ROOT,
+   TAG_DASH_VALUE_BTN_BASE,
+   TAG_DASH_VALUE_SLIDER,
+   TAG_HEADER_BTN,
+   TAG_MENU_CHANNEL,
+   TAG_RES_FOOTER_COPY,
+   TAG_RES_ROOT,
+   clear_dashboard_progress,
+   open_dashboard,
+   open_result_dialog,
+   refresh_dashboard_footer,
+   refresh_dashboard_scope,
+   update_dashboard_caption,
+   update_dashboard_progress,
+};
+
+const PREFS_STORAGE_KEY: &str = "dashboardOptions";
+
+struct HeaderButton {
+   node:     Node,
+   _mounted: Mounted,
+}
+
+#[derive(Default)]
+struct Registrations {
+   header_btn:   Option<HeaderButton>,
+   channel_menu: Option<Action>,
+}
+
+enum ActiveDialog {
+   None,
+   Dashboard(DashboardView),
+   Result {
+      _view:  ResultView,
+      result: SummaryResult,
+   },
+}
+
+struct PersistedPrefs {
+   mode:        CollectMode,
+   count_index: usize,
+   time_index:  usize,
+   format:      SummaryFormat,
+}
+
+impl Default for PersistedPrefs {
+   fn default() -> Self {
+      Self {
+         mode:        CollectMode::Count,
+         count_index: 1, // 250
+         time_index:  1, // 3h
+         format:      SummaryFormat::Topics,
+      }
+   }
+}
+
+thread_local! {
+   static REGS: RefCell<Registrations> = RefCell::new(Registrations::default());
+   static DIALOG: RefCell<ActiveDialog> = const { RefCell::new(ActiveDialog::None) };
+   static DASH_STATE: RefCell<Option<DashboardState>> = const { RefCell::new(None) };
+   static BUSY: Cell<bool> = const { Cell::new(false) };
+   static CANCELLED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn local_offset_sec(at_ms: u64) -> i32 {
+   host::local_offset(at_ms).unwrap_or(0)
+}
+
+fn header_button_component(busy: bool) -> Component {
+   Component::Button(Button {
+      label:    if busy { "Summarizing…" } else { "Summarize" }.to_owned(),
+      icon:     Some(Icon::Mana(if busy { "PaperClock" } else { "Book" }.to_owned())),
+      style:    ButtonStyle::Icon,
+      active:   busy,
+      disabled: false,
+   })
+}
+
+fn set_busy(busy: bool) {
+   BUSY.set(busy);
+   REGS.with_borrow(|r| {
+      if let Some(hb) = &r.header_btn {
+         let _ = hb.node.update(&header_button_component(busy));
+      }
+   });
+   DASH_STATE.with_borrow_mut(|st| {
+      if let Some(s) = st {
+         s.busy = busy;
+      }
+   });
+   DIALOG.with_borrow_mut(|dlg| {
+      if let ActiveDialog::Dashboard(view) = dlg {
+         refresh_dashboard_footer(view, busy);
+         if !busy {
+            clear_dashboard_progress(view);
+         }
+      }
+   });
+}
+
+fn load_prefs() -> PersistedPrefs {
+   let mut p = PersistedPrefs::default();
+   let Some(raw) = storage::get(PREFS_STORAGE_KEY) else {
+      return p;
+   };
+   let Some(val) = JsonValue::parse(&raw) else {
+      return p;
+   };
+   if let Some(m) = val.get("mode").and_then(|v| v.text()).and_then(|s| CollectMode::parse(&s)) {
+      p.mode = m;
+   }
+   if let Some(ci) = val.get("countIndex").and_then(|v| v.unsigned()) {
+      p.count_index = (ci as usize).min(MESSAGE_COUNTS.len() - 1);
+   }
+   if let Some(ti) = val.get("timeIndex").and_then(|v| v.unsigned()) {
+      p.time_index = (ti as usize).min(TIME_RANGES.len() - 1);
+   }
+   if let Some(f) = val.get("format").and_then(|v| v.text()).and_then(|s| SummaryFormat::parse(&s)) {
+      p.format = f;
+   }
+   p
+}
+
+fn save_prefs(st: &DashboardState) {
+   let json = format!(
+      "{{\"mode\":{},\"countIndex\":{},\"timeIndex\":{},\"format\":{}}}",
+      json_escape(st.mode.as_str()),
+      st.count_index,
+      st.time_index,
+      json_escape(st.format.as_str()),
+   );
+   let _ = storage::set(PREFS_STORAGE_KEY, &json);
+}
+
+fn define_plugin_settings() {
+   let specs = vec![
+      SettingSpec {
+         key:         "apiKey".to_owned(),
+         title:       "Gemini API Key".to_owned(),
+         description: Some("Get a key at Google AI Studio (aistudio.google.com).".to_owned()),
+         kind:        SettingKind::Secret(String::new()),
+      },
+      SettingSpec {
+         key:         "apiModel".to_owned(),
+         title:       "Gemini Model".to_owned(),
+         description: Some(format!("Leave empty for default ({DEFAULT_GEMINI_MODEL}).")),
+         kind:        SettingKind::Text(String::new()),
+      },
+      SettingSpec {
+         key:         "testApiKey".to_owned(),
+         title:       "Test API Key".to_owned(),
+         description: Some("Verify your Gemini API key and model.".to_owned()),
+         kind:        SettingKind::Button(Some(Icon::Mana("Sparkles".to_owned()))),
+      },
+      SettingSpec {
+         key:         "language".to_owned(),
+         title:       "Language".to_owned(),
+         description: Some("Language used for generated summaries.".to_owned()),
+         kind:        SettingKind::Select(SettingSelect {
+            options: vec![
+               SettingChoice { value: "auto".to_owned(), label: "Discord language".to_owned() },
+               SettingChoice { value: "Korean".to_owned(), label: "한국어 (Korean)".to_owned() },
+               SettingChoice { value: "English".to_owned(), label: "English".to_owned() },
+               SettingChoice { value: "Japanese".to_owned(), label: "日本語 (Japanese)".to_owned() },
+               SettingChoice { value: "Chinese".to_owned(), label: "中文 (Chinese)".to_owned() },
+               SettingChoice { value: "French".to_owned(), label: "Français".to_owned() },
+               SettingChoice { value: "German".to_owned(), label: "Deutsch".to_owned() },
+               SettingChoice { value: "Spanish".to_owned(), label: "Español".to_owned() },
+               SettingChoice { value: "Russian".to_owned(), label: "Русский".to_owned() },
+            ],
+            default: "auto".to_owned(),
+         }),
+      },
+      SettingSpec {
+         key:         "webhookUrl".to_owned(),
+         title:       "Discord Webhook URL".to_owned(),
+         description: Some("When set, summaries are sent to this Discord webhook automatically.".to_owned()),
+         kind:        SettingKind::Secret(String::new()),
+      },
+      SettingSpec {
+         key:         "customPrompt".to_owned(),
+         title:       "Custom Prompt".to_owned(),
+         description: Some("Optional extra instructions applied to summaries.".to_owned()),
+         kind:        SettingKind::Multiline(String::new()),
+      },
+   ];
+   settings::define(&specs);
+
+   settings::define_shortcuts(&[settings::Shortcut {
+      key:         "openDashboard".to_owned(),
+      title:       "Open Summarize Dialog".to_owned(),
+      description: Some("Opens Summarize for the current channel.".to_owned()),
+      default:     settings::Keys {
+         key:   "s".to_owned(),
+         ctrl:  false,
+         shift: true,
+         alt:   true,
+      },
+   }]);
+}
+
+async fn open_dashboard_for_channel(channel_id: u64) {
+   let prefs = load_prefs();
+   let meta = load_channel_metadata(channel_id, &[]).await;
+   let unread = read_channel_unread_state(channel_id).await;
+   let offset = local_offset_sec(host::now());
+
+   let subtitle = if meta.guild_id.is_some() {
+      format!("#{} · {}", meta.channel_name, meta.guild_name)
+   } else {
+      meta.channel_name.clone()
+   };
+   let last_summary_time =
+      get_channel_checkpoint(channel_id).map(|cp| format_clock(cp.summarized_at, offset));
+
+   let state = DashboardState {
+      channel_id,
+      subtitle,
+      has_unread: unread.has_unread,
+      unread_mentions: unread.mention_count,
+      last_summary_time,
+      mode: prefs.mode,
+      count_index: prefs.count_index,
+      time_index: prefs.time_index,
+      format: prefs.format,
+      busy: BUSY.get(),
+      progress_value: 0.0,
+      status_text: String::new(),
+   };
+
+   DIALOG.set(ActiveDialog::None);
+   match open_dashboard(&state) {
+      Ok(view) => {
+         DASH_STATE.set(Some(state));
+         DIALOG.set(ActiveDialog::Dashboard(view));
+      },
+      Err(err) => toast(&format!("Could not open Summarize: {err}")),
+   }
+}
+
+fn push_progress(value: f32, msg: &str) {
+   DASH_STATE.with_borrow_mut(|st| {
+      if let Some(s) = st {
+         s.progress_value = value;
+         s.status_text = msg.to_owned();
+      }
+   });
+   DIALOG.with_borrow_mut(|dlg| {
+      if let ActiveDialog::Dashboard(view) = dlg {
+         update_dashboard_progress(view, value, msg);
+      }
+   });
+}
+
+async fn resolve_target_language(cfg: &PluginSettings) -> String {
+   let lang = cfg.language.trim();
+   if lang.is_empty() || lang.eq_ignore_ascii_case("auto") {
+      let locale = get_discord_locale().await;
+      language_name(&locale).to_owned()
+   } else {
+      lang.to_owned()
+   }
+}
+
+async fn run_summary_flow(
+   channel_id: u64,
+   mode: CollectMode,
+   limit: usize,
+   hours: u64,
+   format: SummaryFormat,
+) {
+   if BUSY.get() {
+      toast("Already summarizing.");
+      return;
+   }
+   let cfg = PluginSettings::load();
+   if cfg.api_key.trim().is_empty() {
+      notify(
+         "Gemini API Key Missing",
+         Some("Add your key in Sunbird Plugin Settings → Chat Summaries."),
+         false,
+      );
+      return;
+   }
+
+   CANCELLED.set(false);
+   set_busy(true);
+
+   let resolved_stop = match mode {
+      CollectMode::Unread => read_channel_unread_state(channel_id).await.ack_message_id,
+      CollectMode::SinceLast => get_channel_checkpoint(channel_id).map(|cp| cp.last_msg_id),
+      CollectMode::Count | CollectMode::Time => None,
+   };
+
+   push_progress(0.05, "Collecting messages…");
+
+   let params = CollectParams {
+      channel_id,
+      mode,
+      limit,
+      hours,
+      stop_at_message_id: resolved_stop,
+      include_stop: false,
+   };
+
+   let outcome = collect_channel_messages(
+      &params,
+      || CANCELLED.get(),
+      |collected, total_hint, wait_note| {
+         let frac = match total_hint {
+            Some(tot) if tot > 0 => 0.05 + 0.45 * ((collected as f32) / (tot as f32)).min(1.0),
+            _ => (0.10 + (collected as f32) / 1000.0).min(0.48),
+         };
+         let text = match (total_hint, wait_note) {
+            (_, Some(note)) => format!("Collecting messages… ({collected}) · {note}"),
+            (Some(tot), None) => format!("Collecting messages… ({collected} / {tot})"),
+            (None, None) => format!("Collecting messages… ({collected})"),
+         };
+         push_progress(frac, &text);
+      },
+   )
+   .await;
+
+   let messages = match outcome {
+      Ok(out) if out.cancelled => {
+         set_busy(false);
+         toast("Cancelled.");
+         return;
+      },
+      Ok(out) if out.messages.is_empty() => {
+         set_busy(false);
+         toast("No messages found to summarize.");
+         return;
+      },
+      Ok(out) => out.messages,
+      Err(err) => {
+         set_busy(false);
+         notify("Summarize Failed", Some(&err), false);
+         return;
+      },
+   };
+
+   push_progress(0.55, "Preparing summary…");
+
+   let meta = load_channel_metadata(channel_id, &messages).await;
+   let language = resolve_target_language(&cfg).await;
+   let now = host::now();
+   let offset = local_offset_sec(now);
+
+   let segments = match format {
+      SummaryFormat::Time => {
+         if mode == CollectMode::Time {
+            split_into_segments(&messages, hours, now, offset)
+         } else {
+            split_by_span(&messages, offset)
+         }
+      },
+      SummaryFormat::Topics | SummaryFormat::Tldr | SummaryFormat::Decisions => {
+         whole_span(&messages, offset)
+      },
+   };
+
+   let mut tagged_ctx = TaggedLogContext::new(&meta);
+   let (chat_log, counted) = build_chat_log(&segments, &mut tagged_ctx, offset);
+   if counted == 0 || chat_log.trim().is_empty() {
+      set_busy(false);
+      toast("No readable conversation messages found.");
+      return;
+   }
+
+   let model = cfg.active_model();
+   let generated = generate_with_auto_chunking(
+      &cfg.api_key,
+      &model,
+      &chat_log,
+      &language,
+      &cfg.custom_prompt,
+      format,
+      || CANCELLED.get(),
+      |frac, status| push_progress(frac, status),
+   )
+   .await;
+
+   set_busy(false);
+
+   let raw_summary = match generated {
+      Ok(s) => s,
+      Err(err) => {
+         if err == "Cancelled." {
+            toast("Cancelled.");
+         } else {
+            notify("Summarize Failed", Some(&err), false);
+         }
+         return;
+      },
+   };
+
+   let resolved_summary = tagged_ctx.people_tags.resolve(&raw_summary);
+   let (first_ts, last_ts) = time_range_bounds(&messages);
+
+   if let Some(last_msg) = messages.last() {
+      save_channel_checkpoint(channel_id, last_msg.id, host::now());
+   }
+
+   let mut names_map: HashMap<u64, String> = HashMap::new();
+   for msg in &messages {
+      if let Some(a) = &msg.author {
+         names_map.insert(a.id, meta.display_name(Some(a)));
+      }
+      if let Some(a) = &msg.referenced_author {
+         names_map.insert(a.id, meta.display_name(Some(a)));
+      }
+   }
+   for &uid in meta.user_by_id.keys() {
+      names_map.entry(uid).or_insert_with(|| meta.display_name_by_id(uid));
+   }
+
+   let channel_title = if meta.guild_id.is_some() {
+      format!("#{}", meta.channel_name)
+   } else {
+      meta.channel_name.clone()
+   };
+
+   let result = SummaryResult {
+      channel_title,
+      summary: resolved_summary,
+      message_count: messages.len(),
+      first_ts,
+      last_ts,
+      names: names_map.into_iter().collect(),
+   };
+
+   // Auto-send to webhook immediately when configured
+   let webhook_url = cfg.webhook_url.trim();
+   if !webhook_url.is_empty() {
+      if is_discord_webhook_url(webhook_url) {
+         match send_to_webhook(
+            webhook_url,
+            &result.channel_title,
+            &result.summary,
+            result.message_count,
+            |id| result.name_of(id),
+         )
+         .await
+         {
+            Ok(()) => toast("Sent summary to webhook."),
+            Err(err) => notify("Webhook Error", Some(&err), false),
+         }
+      } else {
+         notify(
+            "Invalid Webhook URL",
+            Some("Webhook URL must be an official Discord webhook URL."),
+            false,
+         );
+      }
+   }
+
+   DIALOG.set(ActiveDialog::None);
+   match open_result_dialog(&result, offset) {
+      Ok(view) => DIALOG.set(ActiveDialog::Result {
+         _view: view,
+         result,
+      }),
+      Err(err) => toast(&format!("Could not open summary: {err}")),
+   }
+}
+
+fn format_copy_text(result: &SummaryResult) -> String {
+   let body = result
+      .summary
+      .lines()
+      .map(|line| {
+         if let Some(topic) = parse_topic(line) {
+            let safe = mentions_to_names(&topic, |id| result.name_of(id));
+            format!("\n### {safe}")
+         } else {
+            mentions_to_names(line, |id| result.name_of(id))
+         }
+      })
+      .collect::<Vec<_>>()
+      .join("\n");
+   format!("## {}\n{}", result.channel_title, body.trim())
+}
+
+struct ChatSummaries;
+
+#[sunbird_sdk::plugin(
+   grants: [gateway, discord_read, http],
+   description: "Summarize Discord channels with Gemini AI in native Discord dialogs.",
+   version: "1.0.0",
+   author: "komi-juru (Sunbird WASM port)",
+   min_sunbird: "2026.12.19.2012",
+)]
+impl Plugin for ChatSummaries {
+   async fn init() -> Result<(), String> {
+      define_plugin_settings();
+
+      let mut regs = Registrations::default();
+
+      if let Ok(btn) = Node::create(TAG_HEADER_BTN, &header_button_component(false)) {
+         match mount(Slot::HeaderActions.name(), &btn) {
+            Ok(mounted) => {
+               regs.header_btn = Some(HeaderButton {
+                  node:     btn,
+                  _mounted: mounted,
+               });
+            },
+            Err(err) => log::write(Level::Warn, &format!("mount header-actions: {err:?}")),
+         }
+      }
+
+      regs.channel_menu = add_menu_action(
+         TAG_MENU_CHANNEL,
+         MenuTarget::Channel,
+         &MessageAction {
+            row:         UiChoice {
+               label:  "Summarize Channel".to_owned(),
+               icon:   Some(Icon::Mana("Book".to_owned())),
+               danger: false,
+            },
+            priority:    10,
+            conditional: false,
+            children:    Vec::new(),
+         },
+      )
+      .ok();
+
+      REGS.set(regs);
+      Ok(())
+   }
+
+   async fn setting_pressed(key: String) {
+      match key.as_str() {
+         "testApiKey" => {
+            toast("Testing Gemini API key…");
+            match test_gemini_connection().await {
+               Ok(msg) => notify("Gemini API Key Valid", Some(&msg), false),
+               Err(err) => notify("Gemini API Test Failed", Some(&err), false),
+            }
+         },
+         "openDashboard" => {
+            if let Some(ch) = current_place().channel {
+               open_dashboard_for_channel(ch).await;
+            }
+         },
+         _ => {},
+      }
+   }
+
+   async fn menu_action(tag: u32, _child: Option<u32>, target: MenuTarget, id: u64) {
+      if tag == TAG_MENU_CHANNEL && target == MenuTarget::Channel {
+         open_dashboard_for_channel(id).await;
+      }
+   }
+
+   async fn ui_event(tag: u32, event: UiEvent, place: Place) {
+      if tag == TAG_HEADER_BTN && matches!(event, UiEvent::Press) {
+         if let Some(ch) = place.channel.or_else(|| current_place().channel) {
+            open_dashboard_for_channel(ch).await;
+         }
+         return;
+      }
+
+      if matches!(event, UiEvent::Dismissed) && matches!(tag, TAG_DASH_ROOT | TAG_RES_ROOT) {
+         DIALOG.set(ActiveDialog::None);
+         return;
+      }
+
+      match tag {
+         TAG_DASH_MODE_SEG => {
+            if let UiEvent::Input(val) = event
+               && let Some(mode) = CollectMode::parse(&val)
+            {
+               DASH_STATE.with_borrow_mut(|st| {
+                  if let Some(s) = st {
+                     s.mode = mode;
+                     save_prefs(s);
+                     DIALOG.with_borrow_mut(|dlg| {
+                        if let ActiveDialog::Dashboard(view) = dlg {
+                           refresh_dashboard_scope(view, s);
+                        }
+                     });
+                  }
+               });
+            }
+         },
+         t if (TAG_DASH_MODE_BTN_BASE..TAG_DASH_MODE_BTN_BASE + 4).contains(&t) => {
+            if matches!(event, UiEvent::Press) {
+               let idx = (t - TAG_DASH_MODE_BTN_BASE) as usize;
+               if let Some(&mode) = CollectMode::ALL.get(idx) {
+                  let ch = DASH_STATE.with_borrow_mut(|st| {
+                     st.as_mut().map(|s| {
+                        s.mode = mode;
+                        save_prefs(s);
+                        s.channel_id
+                     })
+                  });
+                  if let Some(ch) = ch {
+                     open_dashboard_for_channel(ch).await;
+                  }
+               }
+            }
+         },
+         TAG_DASH_VALUE_SLIDER => {
+            if let UiEvent::Input(val) = event
+               && let Ok(num) = val.parse::<f32>()
+            {
+               let idx = num.round().max(0.0) as usize;
+               DASH_STATE.with_borrow_mut(|st| {
+                  if let Some(s) = st {
+                     match s.mode {
+                        CollectMode::Count => s.count_index = idx.min(MESSAGE_COUNTS.len() - 1),
+                        CollectMode::Time => s.time_index = idx.min(TIME_RANGES.len() - 1),
+                        _ => {},
+                     }
+                     save_prefs(s);
+                     DIALOG.with_borrow(|dlg| {
+                        if let ActiveDialog::Dashboard(view) = dlg {
+                           update_dashboard_caption(view, s);
+                        }
+                     });
+                  }
+               });
+            }
+         },
+         t if (TAG_DASH_VALUE_BTN_BASE..TAG_DASH_VALUE_BTN_BASE + 5).contains(&t) => {
+            if matches!(event, UiEvent::Press) {
+               let idx = (t - TAG_DASH_VALUE_BTN_BASE) as usize;
+               DASH_STATE.with_borrow_mut(|st| {
+                  if let Some(s) = st {
+                     match s.mode {
+                        CollectMode::Count => s.count_index = idx.min(MESSAGE_COUNTS.len() - 1),
+                        CollectMode::Time => s.time_index = idx.min(TIME_RANGES.len() - 1),
+                        _ => {},
+                     }
+                     save_prefs(s);
+                     DIALOG.with_borrow_mut(|dlg| {
+                        if let ActiveDialog::Dashboard(view) = dlg {
+                           refresh_dashboard_scope(view, s);
+                        }
+                     });
+                  }
+               });
+            }
+         },
+         TAG_DASH_FORMAT_SEG => {
+            if let UiEvent::Input(val) = event
+               && let Some(fmt) = SummaryFormat::parse(&val)
+            {
+               DASH_STATE.with_borrow_mut(|st| {
+                  if let Some(s) = st {
+                     s.format = fmt;
+                     save_prefs(s);
+                  }
+               });
+            }
+         },
+         t if (TAG_DASH_FORMAT_BTN_BASE..TAG_DASH_FORMAT_BTN_BASE + 4).contains(&t) => {
+            if matches!(event, UiEvent::Press) {
+               let idx = (t - TAG_DASH_FORMAT_BTN_BASE) as usize;
+               if let Some(&fmt) = SummaryFormat::ALL.get(idx) {
+                  let ch = DASH_STATE.with_borrow_mut(|st| {
+                     st.as_mut().map(|s| {
+                        s.format = fmt;
+                        save_prefs(s);
+                        s.channel_id
+                     })
+                  });
+                  if let Some(ch) = ch {
+                     open_dashboard_for_channel(ch).await;
+                  }
+               }
+            }
+         },
+         TAG_DASH_FOOTER_CANCEL => {
+            if matches!(event, UiEvent::Press) {
+               CANCELLED.set(true);
+               toast("Cancelling…");
+            }
+         },
+         TAG_DASH_FOOTER_RUN => {
+            if matches!(event, UiEvent::Press) {
+               let snap = DASH_STATE.with_borrow(Clone::clone);
+               if let Some(s) = snap {
+                  run_summary_flow(
+                     s.channel_id,
+                     s.mode,
+                     MESSAGE_COUNTS[s.count_index.min(MESSAGE_COUNTS.len() - 1)],
+                     TIME_RANGES[s.time_index.min(TIME_RANGES.len() - 1)],
+                     s.format,
+                  )
+                  .await;
+               }
+            }
+         },
+         TAG_RES_FOOTER_COPY => {
+            if matches!(event, UiEvent::Press) {
+               DIALOG.with_borrow(|d| {
+                  if let ActiveDialog::Result { result, .. } = d {
+                     copy(&format_copy_text(result));
+                     toast("Copied summary.");
+                  }
+               });
+            }
+         },
+         _ => {},
+      }
+   }
+}

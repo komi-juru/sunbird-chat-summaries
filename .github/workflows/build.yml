@@ -1,0 +1,55 @@
+name: Build Sunbird WASM Plugins
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BINARYEN: version_133
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install binaryen (wasm-opt)
+        run: |
+          cd "$RUNNER_TEMP"
+          name="binaryen-$BINARYEN-x86_64-linux.tar.gz"
+          curl -fsSLO "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/$name"
+          tar xzf "$name"
+          echo "$RUNNER_TEMP/binaryen-$BINARYEN/bin" >> "$GITHUB_PATH"
+
+      - name: Install plugin-pack
+        run: |
+          rev=$(grep -oP 'sunbird-sdk\s*=\s*\{[^}]*rev\s*=\s*"\K[0-9a-f]+' Cargo.toml)
+          cd "$RUNNER_TEMP"
+          cargo +stable install --locked --git https://github.com/sunbird-tools/sunbird --rev "$rev" plugin-pack
+
+      - name: Pack WASM plugins
+        run: plugin-pack chat-summaries --out dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sunbird-wasm-plugins
+          path: dist/*.wasm
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.wasm
+          generate_release_notes: true
