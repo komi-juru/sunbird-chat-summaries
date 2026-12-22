@@ -105,6 +105,7 @@ pub struct SummaryResult {
    pub id:            u64,
    pub channel_id:    u64,
    pub channel_title: String,
+   pub guild_name:    String,
    pub format:        SummaryFormat,
    pub summary:       String,
    pub variants:      Vec<(SummaryFormat, String)>,
@@ -163,7 +164,7 @@ pub struct HistoryView {
    pub _dialog:     Mounted,
    pub root_tag:    u32,
    pub split:       bool,
-   pub row_buttons: Vec<Node>,
+   pub row_buttons: Vec<(usize, Node)>,
    pub detail_slot: Option<Node>,
    pub detail_node: Option<Node>,
 }
@@ -195,7 +196,7 @@ pub struct AutoView {
    pub _dialog:       Mounted,
    pub root_tag:      u32,
    pub split:         bool,
-   pub row_buttons:   Vec<Node>,
+   pub row_buttons:   Vec<(usize, Node)>,
    pub detail_slot:   Node,
    pub detail_inner:  Option<Node>,
    pub value_caption: Option<Node>,
@@ -836,9 +837,14 @@ fn build_history_detail(item: &SummaryResult, offset_sec: i32) -> Option<Node> {
    if let Some(h) = text_node(TAG_HIST_ROOT, &item.channel_title, TextStyle::Heading) {
       header.insert(&h, None);
    }
+   let prefix = if !item.guild_name.is_empty() && item.guild_name != "Direct Messages" {
+      format!("{} · ", item.guild_name)
+   } else {
+      String::new()
+   };
    let meta = if item.first_ts > 0 && item.last_ts > 0 {
       format!(
-         "{} messages · {}–{} · {}",
+         "{prefix}{} messages · {}–{} · {}",
          item.message_count,
          format_clock(item.first_ts, offset_sec),
          format_clock(item.last_ts, offset_sec),
@@ -846,7 +852,7 @@ fn build_history_detail(item: &SummaryResult, offset_sec: i32) -> Option<Node> {
       )
    } else {
       format!(
-         "{} messages · {}",
+         "{prefix}{} messages · {}",
          item.message_count,
          format_short_datetime(item.created_at, offset_sec)
       )
@@ -905,6 +911,20 @@ fn clip_label(text: &str, max_width: usize) -> String {
    out
 }
 
+fn group_indices<T>(items: &[T], mut group_of: impl FnMut(&T) -> &str) -> Vec<(String, Vec<usize>)> {
+   let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+   for (i, item) in items.iter().take(20).enumerate() {
+      let raw = group_of(item).trim();
+      let key = if raw.is_empty() { "Other" } else { raw };
+      if let Some((_, list)) = groups.iter_mut().find(|(k, _)| k == key) {
+         list.push(i);
+      } else {
+         groups.push((key.to_owned(), vec![i]));
+      }
+   }
+   groups
+}
+
 fn history_row_button(item: &SummaryResult, offset_sec: i32, active: bool) -> Component {
    let name = clip_label(&item.channel_title, 14);
    Component::Button(Button {
@@ -934,36 +954,45 @@ pub fn open_history_dialog(
          root.insert(&t, None);
       }
    } else if let Ok(panes) = Node::create_panes(TAG_HIST_ROOT, 240, 460) {
-      // Desktop native 2-column split view
+      // Desktop native 2-column split view grouped by server
       split = true;
       let sel_idx = selected.min(items.len() - 1);
-      let left = Node::create(TAG_HIST_ROOT, &col(Space::Xs)).map_err(|e| format!("{e:?}"))?;
+      let left = Node::create(TAG_HIST_ROOT, &col(Space::Md)).map_err(|e| format!("{e:?}"))?;
+      let groups = group_indices(items, |it| &it.guild_name);
 
-      for (i, item) in items.iter().take(20).enumerate() {
-         let active = i == sel_idx;
-         let btn = Node::create(
-            TAG_HIST_SELECT_BASE + i as u32,
-            &history_row_button(item, offset_sec, active),
-         )
-         .map_err(|e| format!("{e:?}"))?;
-
-         if let Ok(ctx_menu) = Node::create_context_menu(TAG_HIST_ROOT) {
-            ctx_menu.insert(&btn, None);
-            if let Some(del) = button_node(
-               TAG_HIST_DEL_BASE + i as u32,
-               "Delete",
-               Some("Trash"),
-               ButtonStyle::Danger,
-               false,
-               false,
-            ) {
-               ctx_menu.insert(&del, None);
-            }
-            left.insert(&ctx_menu, None);
-         } else {
-            left.insert(&btn, None);
+      for (group_name, indices) in groups {
+         let sec = Node::create(TAG_HIST_ROOT, &col(Space::None)).map_err(|e| format!("{e:?}"))?;
+         if let Some(hdr) = text_node(TAG_HIST_ROOT, &clip_label(&group_name, 22), TextStyle::Muted) {
+            sec.insert(&hdr, None);
          }
-         row_buttons.push(btn);
+         for i in indices {
+            let item = &items[i];
+            let active = i == sel_idx;
+            let btn = Node::create(
+               TAG_HIST_SELECT_BASE + i as u32,
+               &history_row_button(item, offset_sec, active),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+
+            if let Ok(ctx_menu) = Node::create_context_menu(TAG_HIST_ROOT) {
+               ctx_menu.insert(&btn, None);
+               if let Some(del) = button_node(
+                  TAG_HIST_DEL_BASE + i as u32,
+                  "Delete",
+                  Some("Trash"),
+                  ButtonStyle::Danger,
+                  false,
+                  false,
+               ) {
+                  ctx_menu.insert(&del, None);
+               }
+               sec.insert(&ctx_menu, None);
+            } else {
+               sec.insert(&btn, None);
+            }
+            row_buttons.push((i, btn));
+         }
+         left.insert(&sec, None);
       }
 
       let right = Node::create(TAG_HIST_ROOT, &col(Space::Sm)).map_err(|e| format!("{e:?}"))?;
@@ -1097,9 +1126,9 @@ pub fn select_history_item(
       return;
    }
    let sel_idx = selected.min(items.len() - 1);
-   for (i, btn) in view.row_buttons.iter().enumerate() {
-      if let Some(item) = items.get(i) {
-         let _ = btn.update(&history_row_button(item, offset_sec, i == sel_idx));
+   for (idx, btn) in &view.row_buttons {
+      if let Some(item) = items.get(*idx) {
+         let _ = btn.update(&history_row_button(item, offset_sec, *idx == sel_idx));
       }
    }
    if let Some(slot) = &view.detail_slot {
@@ -1165,14 +1194,20 @@ fn build_auto_detail(state: &AutoState) -> Option<(Node, Option<Node>)> {
    if let Some(h) = text_node(TAG_AUTO_ROOT, &entry.rule.channel_title, TextStyle::Heading) {
       header.insert(&h, None);
    }
+   let guild_prefix =
+      if !entry.rule.guild_name.is_empty() && entry.rule.guild_name != "Direct Messages" {
+         format!("{} · ", entry.rule.guild_name)
+      } else {
+         String::new()
+      };
    let sub = if entry.rule.enabled {
       match entry.buffered_count {
-         0 => "No messages queued yet".to_owned(),
-         1 => "1 message queued".to_owned(),
-         n => format!("{n} messages queued"),
+         0 => format!("{guild_prefix}No messages queued yet"),
+         1 => format!("{guild_prefix}1 message queued"),
+         n => format!("{guild_prefix}{n} messages queued"),
       }
    } else {
-      "Automatically summarizes new messages while Discord is open.".to_owned()
+      format!("{guild_prefix}Automatically summarizes new messages while Discord is open.")
    };
    if let Some(s) = text_node(TAG_AUTO_ROOT, &sub, TextStyle::Muted) {
       header.insert(&s, None);
@@ -1313,31 +1348,41 @@ pub fn open_auto_dialog(root_tag: u32, state: &AutoState) -> Result<AutoView, St
       && let Ok(panes) = Node::create_panes(TAG_AUTO_ROOT, 230, 420)
    {
       split = true;
-      let left = Node::create(TAG_AUTO_ROOT, &col(Space::Xs)).map_err(|e| format!("{e:?}"))?;
-      for (i, entry) in state.entries.iter().take(20).enumerate() {
-         let active = i == state.selected;
-         let btn = Node::create(
-            TAG_AUTO_SELECT_BASE + i as u32,
-            &auto_sidebar_button(entry, active),
-         )
-         .map_err(|e| format!("{e:?}"))?;
-         if let Ok(ctx_menu) = Node::create_context_menu(TAG_AUTO_ROOT) {
-            ctx_menu.insert(&btn, None);
-            if let Some(del) = button_node(
-               TAG_AUTO_DEL_BASE + i as u32,
-               "Remove",
-               Some("Trash"),
-               ButtonStyle::Danger,
-               false,
-               false,
-            ) {
-               ctx_menu.insert(&del, None);
-            }
-            left.insert(&ctx_menu, None);
-         } else {
-            left.insert(&btn, None);
+      let left = Node::create(TAG_AUTO_ROOT, &col(Space::Md)).map_err(|e| format!("{e:?}"))?;
+      let groups = group_indices(&state.entries, |e| &e.rule.guild_name);
+
+      for (group_name, indices) in groups {
+         let sec = Node::create(TAG_AUTO_ROOT, &col(Space::None)).map_err(|e| format!("{e:?}"))?;
+         if let Some(hdr) = text_node(TAG_AUTO_ROOT, &clip_label(&group_name, 20), TextStyle::Muted) {
+            sec.insert(&hdr, None);
          }
-         row_buttons.push(btn);
+         for i in indices {
+            let entry = &state.entries[i];
+            let active = i == state.selected;
+            let btn = Node::create(
+               TAG_AUTO_SELECT_BASE + i as u32,
+               &auto_sidebar_button(entry, active),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            if let Ok(ctx_menu) = Node::create_context_menu(TAG_AUTO_ROOT) {
+               ctx_menu.insert(&btn, None);
+               if let Some(del) = button_node(
+                  TAG_AUTO_DEL_BASE + i as u32,
+                  "Remove",
+                  Some("Trash"),
+                  ButtonStyle::Danger,
+                  false,
+                  false,
+               ) {
+                  ctx_menu.insert(&del, None);
+               }
+               sec.insert(&ctx_menu, None);
+            } else {
+               sec.insert(&btn, None);
+            }
+            row_buttons.push((i, btn));
+         }
+         left.insert(&sec, None);
       }
       panes.insert(&left, None);
       panes.insert(&detail_slot, None);
@@ -1385,9 +1430,9 @@ pub fn open_auto_dialog(root_tag: u32, state: &AutoState) -> Result<AutoView, St
 
 pub fn refresh_auto_view(view: &mut AutoView, state: &AutoState) {
    if view.split {
-      for (i, btn) in view.row_buttons.iter().enumerate() {
-         if let Some(entry) = state.entries.get(i) {
-            let _ = btn.update(&auto_sidebar_button(entry, i == state.selected));
+      for (idx, btn) in &view.row_buttons {
+         if let Some(entry) = state.entries.get(*idx) {
+            let _ = btn.update(&auto_sidebar_button(entry, *idx == state.selected));
          }
       }
    }
@@ -1412,7 +1457,7 @@ pub fn update_auto_caption(view: &mut AutoView, state: &AutoState) {
          }));
       }
       if view.split
-         && let Some(btn) = view.row_buttons.get(state.selected)
+         && let Some((_, btn)) = view.row_buttons.iter().find(|(idx, _)| *idx == state.selected)
       {
          let _ = btn.update(&auto_sidebar_button(entry, true));
       }

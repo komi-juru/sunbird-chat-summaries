@@ -35,6 +35,7 @@ use sunbird::plugin::{
 use sunbird_sdk::{Event as GatewayEvent, Slot};
 
 use crate::api::{
+   ChannelMeta,
    CollectParams,
    PluginSettings,
    TaggedLogContext,
@@ -248,6 +249,18 @@ fn set_busy(busy: bool) {
    });
 }
 
+fn resolve_guild_label(meta: &ChannelMeta) -> String {
+   if meta.guild_id.is_some() {
+      if meta.guild_name.trim().is_empty() {
+         "Server".to_owned()
+      } else {
+         meta.guild_name.clone()
+      }
+   } else {
+      "Direct Messages".to_owned()
+   }
+}
+
 fn load_auto_rules() -> Vec<AutoRule> {
    let Some(raw) = storage::get(AUTO_RULES_STORAGE_KEY) else {
       return Vec::new();
@@ -262,6 +275,10 @@ fn load_auto_rules() -> Vec<AutoRule> {
          .get("channelTitle")
          .and_then(|v| v.text())
          .unwrap_or_else(|| format!("#channel-{channel_id}"));
+      let guild_name = entry
+         .get("guildName")
+         .and_then(|v| v.text())
+         .unwrap_or_default();
       let enabled = entry.get("enabled").and_then(|v| v.boolean()).unwrap_or(false);
       let trigger_kind = entry
          .get("triggerKind")
@@ -287,6 +304,7 @@ fn load_auto_rules() -> Vec<AutoRule> {
       out.push(AutoRule {
          channel_id,
          channel_title,
+         guild_name,
          enabled,
          trigger_kind,
          interval_minutes,
@@ -310,9 +328,10 @@ fn save_auto_rules(rules: &[AutoRule]) {
          None => "null".to_owned(),
       };
       out.push_str(&format!(
-         "{{\"channelId\":\"{}\",\"channelTitle\":{},\"enabled\":{},\"triggerKind\":{},\"intervalMinutes\":{},\"messageThreshold\":{},\"webhookTab\":{wh},\"lastRunAt\":{}}}",
+         "{{\"channelId\":\"{}\",\"channelTitle\":{},\"guildName\":{},\"enabled\":{},\"triggerKind\":{},\"intervalMinutes\":{},\"messageThreshold\":{},\"webhookTab\":{wh},\"lastRunAt\":{}}}",
          r.channel_id,
          json_escape(&r.channel_title),
+         json_escape(&r.guild_name),
          r.enabled,
          json_escape(r.trigger_kind.as_str()),
          r.interval_minutes,
@@ -561,6 +580,30 @@ fn upsert_auto_rule(rule: &AutoRule) -> Result<(), String> {
 }
 
 async fn open_auto_manager(focus_channel: Option<u64>) {
+   // Backfill missing guild names on legacy saved rules from local cache
+   let missing_rule_channels: Vec<u64> = AUTO_RULES.with_borrow(|rules| {
+      rules
+         .iter()
+         .filter(|r| r.enabled && r.guild_name.trim().is_empty())
+         .map(|r| r.channel_id)
+         .collect()
+   });
+   if !missing_rule_channels.is_empty() {
+      let mut resolved: HashMap<u64, String> = HashMap::new();
+      for ch_id in missing_rule_channels {
+         let meta = load_channel_metadata(ch_id, &[]).await;
+         resolved.insert(ch_id, resolve_guild_label(&meta));
+      }
+      AUTO_RULES.with_borrow_mut(|rules| {
+         for r in rules.iter_mut() {
+            if let Some(g) = resolved.get(&r.channel_id) {
+               r.guild_name = g.clone();
+            }
+         }
+         save_auto_rules(rules);
+      });
+   }
+
    let mut entries: Vec<AutoChannelEntry> = AUTO_RULES.with_borrow(|rules| {
       AUTO_BUFFERS.with_borrow(|buffers| {
          rules
@@ -585,7 +628,8 @@ async fn open_auto_manager(focus_channel: Option<u64>) {
          } else {
             meta.channel_name.clone()
          };
-         let mut rule = AutoRule::default_for(ch_id, channel_title);
+         let guild_name = resolve_guild_label(&meta);
+         let mut rule = AutoRule::default_for(ch_id, channel_title, guild_name);
          rule.last_run_at = host::now();
          let buffered_count = AUTO_BUFFERS.with_borrow(|b| b.get(&ch_id).map_or(0, Vec::len));
          entries.insert(0, AutoChannelEntry {
@@ -737,6 +781,7 @@ async fn run_auto_summary(channel_id: u64) {
       id: finished_at,
       channel_id,
       channel_title: channel_title.clone(),
+      guild_name: resolve_guild_label(&meta),
       format: initial_fmt,
       summary: initial_summary,
       variants,
@@ -858,10 +903,16 @@ fn load_history() -> Vec<SummaryResult> {
          variants.push((format, summary.clone()));
       }
 
+      let guild_name = entry
+         .get("guildName")
+         .and_then(|v| v.text())
+         .unwrap_or_default();
+
       out.push(SummaryResult {
          id,
          channel_id,
          channel_title,
+         guild_name,
          format,
          summary,
          variants,
@@ -893,10 +944,11 @@ fn save_history(items: &[SummaryResult]) {
          .map(|(f, text)| format!("\"{}\":{}", f.as_str(), json_escape(text)))
          .collect();
       out.push_str(&format!(
-         "{{\"id\":\"{}\",\"channelId\":\"{}\",\"channelTitle\":{},\"format\":{},\"summary\":{},\"variants\":{{{}}},\"messageCount\":{},\"firstTs\":{},\"lastTs\":{},\"createdAt\":{},\"names\":{{{}}}}}",
+         "{{\"id\":\"{}\",\"channelId\":\"{}\",\"channelTitle\":{},\"guildName\":{},\"format\":{},\"summary\":{},\"variants\":{{{}}},\"messageCount\":{},\"firstTs\":{},\"lastTs\":{},\"createdAt\":{},\"names\":{{{}}}}}",
          item.id,
          item.channel_id,
          json_escape(&item.channel_title),
+         json_escape(&item.guild_name),
          json_escape(item.format.as_str()),
          json_escape(&item.summary),
          variants.join(","),
@@ -919,7 +971,35 @@ fn push_history(item: SummaryResult) {
    });
 }
 
-fn show_history(selected: usize) {
+async fn show_history(selected: usize) {
+   // Backfill missing guild names on legacy saved history items from local cache
+   let missing_channels: Vec<u64> = HISTORY.with_borrow(|list| {
+      let mut ids = Vec::new();
+      for item in list {
+         if item.guild_name.trim().is_empty() && !ids.contains(&item.channel_id) {
+            ids.push(item.channel_id);
+         }
+      }
+      ids
+   });
+   if !missing_channels.is_empty() {
+      let mut resolved: HashMap<u64, String> = HashMap::new();
+      for ch_id in missing_channels {
+         let meta = load_channel_metadata(ch_id, &[]).await;
+         resolved.insert(ch_id, resolve_guild_label(&meta));
+      }
+      HISTORY.with_borrow_mut(|list| {
+         for item in list.iter_mut() {
+            if item.guild_name.trim().is_empty()
+               && let Some(g) = resolved.get(&item.channel_id)
+            {
+               item.guild_name = g.clone();
+            }
+         }
+         save_history(list);
+      });
+   }
+
    let items = HISTORY.with_borrow(Clone::clone);
    let sel = if items.is_empty() { 0 } else { selected.min(items.len() - 1) };
    let offset = local_offset_sec(host::now());
@@ -1316,6 +1396,7 @@ async fn run_summary_flow(channel_id: u64, mode: CollectMode, limit: usize, hour
       id: finished_at,
       channel_id,
       channel_title,
+      guild_name: resolve_guild_label(&meta),
       format: initial_fmt,
       summary: initial_summary,
       variants,
@@ -1651,7 +1732,7 @@ impl Plugin for ChatSummaries {
          },
          TAG_DASH_FOOTER_HISTORY => {
             if matches!(event, UiEvent::Press) {
-               show_history(0);
+               show_history(0).await;
             }
          },
          TAG_DASH_FOOTER_CANCEL => {
@@ -1689,7 +1770,7 @@ impl Plugin for ChatSummaries {
          },
          TAG_RES_FOOTER_HISTORY => {
             if matches!(event, UiEvent::Press) {
-               show_history(0);
+               show_history(0).await;
             }
          },
          TAG_RES_FOOTER_WEBHOOK => {
@@ -1774,7 +1855,7 @@ impl Plugin for ChatSummaries {
                      save_history(list);
                   }
                });
-               show_history(next_sel);
+               show_history(next_sel).await;
             }
          },
          TAG_HIST_FOOTER_WEBHOOK => {
@@ -1825,7 +1906,7 @@ impl Plugin for ChatSummaries {
                   save_history(list);
                });
                toast("Cleared history.");
-               show_history(0);
+               show_history(0).await;
             }
          },
          t if (TAG_AUTO_SELECT_BASE..TAG_AUTO_SELECT_BASE + 20).contains(&t) => {

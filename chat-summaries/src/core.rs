@@ -134,6 +134,7 @@ impl AutoTriggerKind {
 pub struct AutoRule {
    pub channel_id:        u64,
    pub channel_title:     String,
+   pub guild_name:        String,
    pub enabled:           bool,
    pub trigger_kind:      AutoTriggerKind,
    pub interval_minutes:  u64,
@@ -143,10 +144,11 @@ pub struct AutoRule {
 }
 
 impl AutoRule {
-   pub fn default_for(channel_id: u64, channel_title: String) -> Self {
+   pub fn default_for(channel_id: u64, channel_title: String, guild_name: String) -> Self {
       Self {
          channel_id,
          channel_title,
+         guild_name,
          enabled: false,
          trigger_kind: AutoTriggerKind::Messages,
          interval_minutes: 180,
@@ -1587,7 +1589,7 @@ mod tests {
 
    #[test]
    fn auto_rule_triggers_safely() {
-      let mut rule = AutoRule::default_for(123, "#general".to_owned());
+      let mut rule = AutoRule::default_for(123, "#general".to_owned(), "My Server".to_owned());
       assert!(!rule.is_threshold_due(200));
       rule.enabled = true;
       rule.message_threshold = 100;
