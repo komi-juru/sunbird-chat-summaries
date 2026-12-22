@@ -363,11 +363,145 @@ pub fn format_short_datetime(ms: u64, offset_sec: i32) -> String {
    format!("{mo}/{d} {h:02}:{m:02}")
 }
 
+fn is_emoji_or_symbol(ch: char) -> bool {
+   if ch.is_whitespace() || ch.is_ascii_punctuation() {
+      return true;
+   }
+   let cp = ch as u32;
+   // Variation selectors, ZWJ, skin tones, Dingbats, Misc Symbols, Emoticons, Pictographs
+   matches!(
+      cp,
+      0x200B..=0x200F
+         | 0x2028..=0x206F
+         | 0x2190..=0x27BF
+         | 0xFE00..=0xFE0F
+         | 0x1F000..=0x1FAFF
+   )
+}
+
+fn strip_custom_emojis(text: &str) -> String {
+   let mut out = String::with_capacity(text.len());
+   let bytes = text.as_bytes();
+   let mut i = 0;
+   while i < bytes.len() {
+      if bytes[i] == b'<'
+         && let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b'>')
+      {
+         let end = i + 1 + rel;
+         let inner = &text[i + 1..end];
+         if let Some(rest) = inner.strip_prefix("a:").or_else(|| inner.strip_prefix(':'))
+            && let Some((name, id_part)) = rest.split_once(':')
+            && !name.is_empty()
+            && !id_part.is_empty()
+            && id_part.bytes().all(|b| b.is_ascii_digit())
+         {
+            i = end + 1;
+            continue;
+         }
+      }
+      let ch = text[i..].chars().next().unwrap();
+      out.push(ch);
+      i += ch.len_utf8();
+   }
+   out
+}
+
+fn is_standalone_gif_url(trimmed: &str) -> bool {
+   if trimmed.contains(char::is_whitespace) {
+      return false;
+   }
+   let lower = trimmed.to_ascii_lowercase();
+   let Some(rest) = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")) else {
+      return false;
+   };
+   rest.starts_with("tenor.com/")
+      || rest.starts_with("media.tenor.com/")
+      || rest.starts_with("giphy.com/")
+      || rest.starts_with("media.giphy.com/")
+      || rest.starts_with("klipy.com/")
+}
+
+fn is_bot_command(trimmed: &str) -> bool {
+   let bytes = trimmed.as_bytes();
+   if bytes.len() < 2 {
+      return false;
+   }
+   let prefix = bytes[0];
+   if !matches!(prefix, b'!' | b'.' | b'?' | b';' | b',' | b'$') {
+      return false;
+   }
+   // Must start with ASCII letter immediately after prefix (avoids "...", "???", "!!!")
+   bytes[1].is_ascii_alphabetic()
+}
+
+fn strip_code_blocks(text: &str) -> String {
+   if !text.contains("```") {
+      return text.to_owned();
+   }
+   let mut out = String::with_capacity(text.len());
+   let mut rest = text;
+   while let Some(start) = rest.find("```") {
+      out.push_str(&rest[..start]);
+      let after_open = &rest[start + 3..];
+      if let Some(end) = after_open.find("```") {
+         rest = &after_open[end + 3..];
+      } else {
+         rest = "";
+         break;
+      }
+   }
+   out.push_str(rest);
+   out
+}
+
+fn is_noise_content(raw: &str) -> bool {
+   let trimmed = raw.trim();
+   if trimmed.is_empty() || is_standalone_gif_url(trimmed) || is_bot_command(trimmed) {
+      return true;
+   }
+   let without_code = strip_code_blocks(trimmed);
+   let without_custom = strip_custom_emojis(&without_code);
+   let meaningful: String = without_custom
+      .chars()
+      .filter(|&c| !is_emoji_or_symbol(c))
+      .collect();
+   if meaningful.is_empty() {
+      return true;
+   }
+   // Pure Korean laugh/reaction jamo only (excludes ㅇ/ㄴ/ㄱ so ㅇㅇ, ㄴㄴ, ㄱㄱ, ㅇㅋ stay preserved)
+   if meaningful
+      .chars()
+      .all(|c| matches!(c, 'ㅋ' | 'ㅎ' | 'ㅜ' | 'ㅠ' | 'ㄷ' | 'ㅉ' | 'ㅡ'))
+   {
+      return true;
+   }
+   // Pure English laugh fillers when standalone
+   let lower = meaningful.to_ascii_lowercase();
+   matches!(
+      lower.as_str(),
+      "lol" | "lmao" | "lmfao" | "rofl" | "kek" | "kekw" | "haha" | "hahaha" | "hahahaha" | "hehe" | "xd"
+   )
+}
+
 pub fn is_conversation(msg: &ChatMessage) -> bool {
    if msg.kind != 0 && msg.kind != 19 {
       return false;
    }
-   msg.author.as_ref().is_none_or(|a| !a.bot)
+   if msg.author.as_ref().is_some_and(|a| a.bot) {
+      return false;
+   }
+   // Always preserve replies, rich media/polls/forwards, or heavily reacted messages
+   if msg.reply_to_id.is_some()
+      || !msg.attachments.is_empty()
+      || !msg.embeds.is_empty()
+      || msg.poll.is_some()
+      || !msg.forwarded_contents.is_empty()
+      || msg.reactions.iter().map(|r| r.count).sum::<u32>() >= 3
+   {
+      return true;
+   }
+   // Filter standalone noise (sticker-only, emoji-only, GIF-only, bot commands, pure laughs)
+   !is_noise_content(&msg.content)
 }
 
 pub fn select_messages(messages: &[ChatMessage], cutoff_ms: u64) -> Vec<ChatMessage> {
@@ -495,6 +629,49 @@ pub fn readable_content(text: &str, ctx: &mut dyn LogContext, offset_sec: i32) -
    out
 }
 
+fn strip_tracking_params(text: &str) -> String {
+   if !text.contains("http://") && !text.contains("https://") {
+      return text.to_owned();
+   }
+   text
+      .split(' ')
+      .map(|token| {
+         if !(token.starts_with("https://") || token.starts_with("http://")) {
+            return token.to_owned();
+         }
+         let Some((base, query_and_frag)) = token.split_once('?') else {
+            return token.to_owned();
+         };
+         let (query, frag) = match query_and_frag.split_once('#') {
+            Some((q, f)) => (q, Some(f)),
+            None => (query_and_frag, None),
+         };
+         let kept: Vec<&str> = query
+            .split('&')
+            .filter(|pair| {
+               let k = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+               !k.starts_with("utm_")
+                  && !matches!(
+                     k.as_str(),
+                     "si" | "fbclid" | "gclid" | "igsh" | "igshid" | "feature" | "ref_src" | "ref_url"
+                  )
+            })
+            .collect();
+         let mut rebuilt = base.to_owned();
+         if !kept.is_empty() {
+            rebuilt.push('?');
+            rebuilt.push_str(&kept.join("&"));
+         }
+         if let Some(f) = frag {
+            rebuilt.push('#');
+            rebuilt.push_str(f);
+         }
+         rebuilt
+      })
+      .collect::<Vec<_>>()
+      .join(" ")
+}
+
 pub fn extract_message_body(
    msg: &ChatMessage,
    ctx: &mut dyn LogContext,
@@ -503,10 +680,12 @@ pub fn extract_message_body(
    let mut parts = Vec::new();
    let trimmed = msg.content.trim();
    if !trimmed.is_empty() {
-      let readable = readable_content(trimmed, ctx, offset_sec);
-      let flat = readable.replace('\n', " ");
-      if !flat.trim().is_empty() {
-         parts.push(flat);
+      let without_code = strip_code_blocks(trimmed);
+      let readable = readable_content(&without_code, ctx, offset_sec);
+      let clean_urls = strip_tracking_params(&readable.replace('\n', " "));
+      let clipped = clip(&clean_urls, 420);
+      if !clipped.is_empty() {
+         parts.push(clipped);
       }
    }
 
@@ -627,6 +806,7 @@ pub fn describe_messages_compact(
    let mut lines: Vec<String> = Vec::new();
    let mut last_author_id: Option<u64> = None;
    let mut last_time: u64 = 0;
+   let mut last_body = String::new();
    let mut refs = refs;
 
    for msg in messages {
@@ -644,12 +824,19 @@ pub fn describe_messages_compact(
       });
 
       let author_id = msg.author.as_ref().map(|a| a.id);
-      let can_merge = reply_name.is_none()
+      let same_burst = reply_name.is_none()
          && author_id.is_some()
          && author_id == last_author_id
          && !lines.is_empty()
-         && msg.timestamp_ms.abs_diff(last_time) <= BURST_WINDOW_MS
-         && lines.last().map_or(0, String::len) + body.len() < 480;
+         && msg.timestamp_ms.abs_diff(last_time) <= BURST_WINDOW_MS;
+
+      // Drop consecutive duplicate flood from the same author
+      if same_burst && body == last_body {
+         last_time = msg.timestamp_ms;
+         continue;
+      }
+
+      let can_merge = same_burst && lines.last().map_or(0, String::len) + body.len() < 480;
 
       if can_merge {
          if let Some(last) = lines.last_mut() {
@@ -657,6 +844,7 @@ pub fn describe_messages_compact(
             last.push_str(&body);
          }
          last_time = msg.timestamp_ms;
+         last_body = body;
       } else {
          let sender = ctx.name_of(msg.author.as_ref());
          let prefix = match refs.as_deref_mut() {
@@ -670,6 +858,7 @@ pub fn describe_messages_compact(
          lines.push(line);
          last_author_id = if reply_name.is_some() { None } else { author_id };
          last_time = msg.timestamp_ms;
+         last_body = body;
       }
    }
    lines
@@ -1627,5 +1816,49 @@ mod tests {
       assert!(rule.is_interval_due(1_000_000 + 60 * MINUTE_MS, 5));
       assert_eq!(format_interval_label(60), "1h");
       assert_eq!(format_interval_label(180), "3h");
+   }
+
+   #[test]
+   fn noise_filter_and_compression() {
+      // Pure noise dropped
+      assert!(!is_conversation(&mk_msg(1, 1000, 1, "A", "ㅋㅋㅋㅋ")));
+      assert!(!is_conversation(&mk_msg(2, 1000, 1, "A", "😂😂")));
+      assert!(!is_conversation(&mk_msg(3, 1000, 1, "A", "<:pepe:123456>")));
+      assert!(!is_conversation(&mk_msg(4, 1000, 1, "A", "https://tenor.com/view/cat-123")));
+      assert!(!is_conversation(&mk_msg(5, 1000, 1, "A", "!play song")));
+      assert!(!is_conversation(&mk_msg(6, 1000, 1, "A", "lmao")));
+      let mut sticker_only = mk_msg(7, 1000, 1, "A", "");
+      sticker_only.stickers.push("Wave".to_owned());
+      assert!(!is_conversation(&sticker_only));
+
+      // Meaningful short answers & replies preserved
+      assert!(is_conversation(&mk_msg(8, 1000, 1, "A", "ㅇㅇ")));
+      assert!(is_conversation(&mk_msg(9, 1000, 1, "A", "ㄱㄱ")));
+      assert!(is_conversation(&mk_msg(10, 1000, 1, "A", "ok")));
+      let mut reply_laugh = mk_msg(11, 1000, 1, "A", "ㅋㅋ");
+      reply_laugh.reply_to_id = Some(8);
+      assert!(is_conversation(&reply_laugh));
+
+      // Code-block-only message dropped; mixed message strips code block + tracking URL + duplicate flood
+      assert!(!is_conversation(&mk_msg(15, 1000, 1, "A", "```rust\nfn main() {}\n```")));
+      let code_msg = mk_msg(
+         12,
+         10_000,
+         1,
+         "A",
+         "error:\n```rust\nline1()\nline2()\nline3()\nline4()\n```\nhttps://youtu.be/abc?v=1&si=xyz&utm_source=x",
+      );
+      let dup1 = mk_msg(13, 15_000, 1, "A", "wait");
+      let dup2 = mk_msg(14, 16_000, 1, "A", "wait");
+      let msgs = vec![code_msg, dup1, dup2];
+      let in_log: HashMap<u64, &ChatMessage> = msgs.iter().map(|m| (m.id, m)).collect();
+      let mut ctx = TestCtx;
+      let lines = describe_messages_compact(&msgs, &mut ctx, &in_log, 0, None);
+      assert_eq!(lines.len(), 1);
+      assert!(!lines[0].contains("line1()"));
+      assert!(lines[0].contains("error:"));
+      assert!(lines[0].contains("https://youtu.be/abc?v=1"));
+      assert!(!lines[0].contains("utm_source"));
+      assert_eq!(lines[0].matches("wait").count(), 1);
    }
 }

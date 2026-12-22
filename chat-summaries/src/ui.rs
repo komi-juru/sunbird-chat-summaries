@@ -953,7 +953,7 @@ pub fn open_history_dialog(
       if let Some(t) = text_node(TAG_HIST_ROOT, "No saved summaries yet.", TextStyle::Muted) {
          root.insert(&t, None);
       }
-   } else if let Ok(panes) = Node::create_panes(TAG_HIST_ROOT, 240, 460) {
+   } else if let Ok(panes) = Node::create_panes(TAG_HIST_ROOT, 240, 400) {
       // Desktop native 2-column split view grouped by server
       split = true;
       let sel_idx = selected.min(items.len() - 1);
@@ -1176,7 +1176,7 @@ fn auto_sidebar_button(entry: &AutoChannelEntry, active: bool) -> Component {
 }
 
 fn build_auto_detail(state: &AutoState) -> Option<(Node, Option<Node>)> {
-   let wrap = Node::create(TAG_AUTO_ROOT, &col(Space::Md)).ok()?;
+   let wrap = Node::create(TAG_AUTO_ROOT, &col(Space::Sm)).ok()?;
    let Some(entry) = state.current() else {
       if let Some(t) = text_node(
          TAG_AUTO_ROOT,
@@ -1280,9 +1280,6 @@ fn build_auto_detail(state: &AutoState) -> Option<(Node, Option<Node>)> {
       wrap.insert(&val_col, None);
 
       if state.has_webhook {
-         if let Ok(div) = Node::create(TAG_AUTO_ROOT, &Component::Divider) {
-            wrap.insert(&div, None);
-         }
          let wh_col = Node::create(TAG_AUTO_ROOT, &col(Space::Xs)).ok()?;
          if let Some(lbl) = text_node(TAG_AUTO_ROOT, "Auto-send to Discord Webhook", TextStyle::Muted) {
             wh_col.insert(&lbl, None);
@@ -1345,7 +1342,7 @@ pub fn open_auto_dialog(root_tag: u32, state: &AutoState) -> Result<AutoView, St
    };
 
    if !state.entries.is_empty()
-      && let Ok(panes) = Node::create_panes(TAG_AUTO_ROOT, 230, 420)
+      && let Ok(panes) = Node::create_panes(TAG_AUTO_ROOT, 230, 390)
    {
       split = true;
       let left = Node::create(TAG_AUTO_ROOT, &col(Space::Md)).map_err(|e| format!("{e:?}"))?;
