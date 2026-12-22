@@ -1017,10 +1017,17 @@ where
    C: Fn() -> bool,
    F: FnMut(f32, &str),
 {
+   let max_tokens = match format {
+      SummaryFormat::Tldr => 500,
+      SummaryFormat::Decisions => 800,
+      SummaryFormat::Topics => 1100,
+      SummaryFormat::Time => 1200,
+   };
+
    if chat_log.len() <= MAX_SINGLE_PASS_CHARS {
       on_status(0.70, "Summarizing…");
       let prompt = build_prompt(language, custom_prompt, format, chat_log);
-      return call_gemini(api_key, model, &prompt, 2500).await;
+      return call_gemini(api_key, model, &prompt, max_tokens).await;
    }
 
    let chunks = split_log_into_chunks(chat_log, CHUNK_TARGET_CHARS);
@@ -1037,7 +1044,7 @@ where
       let frac = 0.50 + 0.38 * ((idx as f32) / (total as f32));
       on_status(frac, &format!("Summarizing part {}/{total}…", idx + 1));
       let chunk_prompt = build_chunk_notes_prompt(chunk, idx + 1, total, language);
-      let note = call_gemini(api_key, model, &chunk_prompt, 1200).await?;
+      let note = call_gemini(api_key, model, &chunk_prompt, 700).await?;
       notes.push(note);
    }
 
@@ -1047,7 +1054,7 @@ where
    host::sleep(CHUNK_DELAY_MS).await;
    on_status(0.92, "Finalizing summary…");
    let merge_prompt = build_merge_prompt(language, custom_prompt, format, &notes);
-   call_gemini(api_key, model, &merge_prompt, 2500).await
+   call_gemini(api_key, model, &merge_prompt, max_tokens).await
 }
 
 pub async fn test_gemini_connection() -> Result<String, String> {

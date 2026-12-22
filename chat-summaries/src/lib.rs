@@ -56,6 +56,7 @@ use crate::core::{
    build_chat_log,
    format_clock,
    is_discord_webhook_url,
+   is_segment_header,
    json_escape,
    language_name,
    mentions_to_names,
@@ -68,9 +69,11 @@ use crate::core::{
 use crate::ui::{
    DashboardState,
    DashboardView,
+   HistoryView,
    ResultView,
    SummaryResult,
    TAG_DASH_FOOTER_CANCEL,
+   TAG_DASH_FOOTER_HISTORY,
    TAG_DASH_FOOTER_RUN,
    TAG_DASH_FORMAT_BTN_BASE,
    TAG_DASH_FORMAT_SEG,
@@ -80,11 +83,18 @@ use crate::ui::{
    TAG_DASH_VALUE_BTN_BASE,
    TAG_DASH_VALUE_SLIDER,
    TAG_HEADER_BTN,
+   TAG_HIST_DEL_BASE,
+   TAG_HIST_FOOTER_BACK,
+   TAG_HIST_FOOTER_CLEAR,
+   TAG_HIST_OPEN_BASE,
+   TAG_HIST_ROOT,
    TAG_MENU_CHANNEL,
+   TAG_RES_FOOTER_BACK,
    TAG_RES_FOOTER_COPY,
    TAG_RES_ROOT,
    clear_dashboard_progress,
    open_dashboard,
+   open_history_dialog,
    open_result_dialog,
    refresh_dashboard_footer,
    refresh_dashboard_scope,
@@ -93,6 +103,8 @@ use crate::ui::{
 };
 
 const PREFS_STORAGE_KEY: &str = "dashboardOptions";
+const HISTORY_STORAGE_KEY: &str = "summaryHistory";
+const HISTORY_LIMIT: usize = 20;
 
 struct HeaderButton {
    node:     Node,
@@ -112,22 +124,23 @@ enum ActiveDialog {
       _view:  ResultView,
       result: SummaryResult,
    },
+   History(#[allow(dead_code)] HistoryView),
 }
 
 struct PersistedPrefs {
-   mode:        CollectMode,
-   count_index: usize,
-   time_index:  usize,
-   format:      SummaryFormat,
+   mode:          CollectMode,
+   message_count: usize,
+   time_hours:    u64,
+   format:        SummaryFormat,
 }
 
 impl Default for PersistedPrefs {
    fn default() -> Self {
       Self {
-         mode:        CollectMode::Count,
-         count_index: 1, // 250
-         time_index:  1, // 3h
-         format:      SummaryFormat::Topics,
+         mode:          CollectMode::Count,
+         message_count: 250,
+         time_hours:    3,
+         format:        SummaryFormat::Topics,
       }
    }
 }
@@ -136,6 +149,7 @@ thread_local! {
    static REGS: RefCell<Registrations> = RefCell::new(Registrations::default());
    static DIALOG: RefCell<ActiveDialog> = const { RefCell::new(ActiveDialog::None) };
    static DASH_STATE: RefCell<Option<DashboardState>> = const { RefCell::new(None) };
+   static HISTORY: RefCell<Vec<SummaryResult>> = const { RefCell::new(Vec::new()) };
    static BUSY: Cell<bool> = const { Cell::new(false) };
    static CANCELLED: Cell<bool> = const { Cell::new(false) };
 }
@@ -168,12 +182,152 @@ fn set_busy(busy: bool) {
    });
    DIALOG.with_borrow_mut(|dlg| {
       if let ActiveDialog::Dashboard(view) = dlg {
-         refresh_dashboard_footer(view, busy);
+         let has_history = HISTORY.with_borrow(|h| !h.is_empty());
+         refresh_dashboard_footer(view, busy, has_history);
          if !busy {
             clear_dashboard_progress(view);
          }
       }
    });
+}
+
+fn load_history() -> Vec<SummaryResult> {
+   let Some(raw) = storage::get(HISTORY_STORAGE_KEY) else {
+      return Vec::new();
+   };
+   let Some(arr) = JsonValue::parse(&raw) else {
+      return Vec::new();
+   };
+   let mut out = Vec::new();
+   for entry in arr.items() {
+      let Some(id) = entry.get("id").and_then(|v| v.unsigned()) else { continue };
+      let channel_id = entry.get("channelId").and_then(|v| v.unsigned()).unwrap_or(0);
+      let channel_title = entry
+         .get("channelTitle")
+         .and_then(|v| v.text())
+         .or_else(|| entry.get("channelName").and_then(|v| v.text()).map(|n| format!("#{n}")))
+         .unwrap_or_default();
+      let format = entry
+         .get("format")
+         .and_then(|v| v.text())
+         .and_then(|s| SummaryFormat::parse(&s))
+         .unwrap_or(SummaryFormat::Topics);
+      let summary = entry.get("summary").and_then(|v| v.text()).unwrap_or_default();
+      let message_count = entry
+         .get("messageCount")
+         .and_then(|v| v.unsigned())
+         .or_else(|| {
+            entry
+               .get("stats")
+               .and_then(|s| s.get("messageCount"))
+               .and_then(|v| v.unsigned())
+         })
+         .unwrap_or(0) as usize;
+      let first_ts = entry
+         .get("firstTs")
+         .and_then(|v| v.unsigned())
+         .or_else(|| {
+            entry
+               .get("stats")
+               .and_then(|s| s.get("firstTimestamp"))
+               .and_then(|v| v.unsigned())
+         })
+         .unwrap_or(0);
+      let last_ts = entry
+         .get("lastTs")
+         .and_then(|v| v.unsigned())
+         .or_else(|| {
+            entry
+               .get("stats")
+               .and_then(|s| s.get("lastTimestamp"))
+               .and_then(|v| v.unsigned())
+         })
+         .unwrap_or(0);
+      let created_at = entry.get("createdAt").and_then(|v| v.unsigned()).unwrap_or(id);
+      let names = entry
+         .get("names")
+         .map(|obj| {
+            obj.entries()
+               .into_iter()
+               .filter_map(|(k, v)| Some((k.parse::<u64>().ok()?, v.text()?)))
+               .collect()
+         })
+         .unwrap_or_default();
+
+      out.push(SummaryResult {
+         id,
+         channel_id,
+         channel_title,
+         format,
+         summary,
+         message_count,
+         first_ts,
+         last_ts,
+         created_at,
+         names,
+      });
+   }
+   out.truncate(HISTORY_LIMIT);
+   out
+}
+
+fn save_history(items: &[SummaryResult]) {
+   let mut out = String::from("[");
+   for (i, item) in items.iter().take(HISTORY_LIMIT).enumerate() {
+      if i > 0 {
+         out.push(',');
+      }
+      let names: Vec<String> = item
+         .names
+         .iter()
+         .map(|(uid, n)| format!("\"{uid}\":{}", json_escape(n)))
+         .collect();
+      out.push_str(&format!(
+         "{{\"id\":\"{}\",\"channelId\":\"{}\",\"channelTitle\":{},\"format\":{},\"summary\":{},\"messageCount\":{},\"firstTs\":{},\"lastTs\":{},\"createdAt\":{},\"names\":{{{}}}}}",
+         item.id,
+         item.channel_id,
+         json_escape(&item.channel_title),
+         json_escape(item.format.as_str()),
+         json_escape(&item.summary),
+         item.message_count,
+         item.first_ts,
+         item.last_ts,
+         item.created_at,
+         names.join(","),
+      ));
+   }
+   out.push(']');
+   let _ = storage::set(HISTORY_STORAGE_KEY, &out);
+}
+
+fn push_history(item: SummaryResult) {
+   HISTORY.with_borrow_mut(|list| {
+      list.insert(0, item);
+      list.truncate(HISTORY_LIMIT);
+      save_history(list);
+   });
+}
+
+fn show_history() {
+   let items = HISTORY.with_borrow(Clone::clone);
+   let offset = local_offset_sec(host::now());
+   DIALOG.set(ActiveDialog::None);
+   match open_history_dialog(&items, offset) {
+      Ok(view) => DIALOG.set(ActiveDialog::History(view)),
+      Err(err) => toast(&format!("Could not open history: {err}")),
+   }
+}
+
+fn show_result(result: SummaryResult, from_history: bool) {
+   let offset = local_offset_sec(host::now());
+   DIALOG.set(ActiveDialog::None);
+   match open_result_dialog(&result, offset, from_history) {
+      Ok(view) => DIALOG.set(ActiveDialog::Result {
+         _view: view,
+         result,
+      }),
+      Err(err) => toast(&format!("Could not open summary: {err}")),
+   }
 }
 
 fn load_prefs() -> PersistedPrefs {
@@ -187,11 +341,15 @@ fn load_prefs() -> PersistedPrefs {
    if let Some(m) = val.get("mode").and_then(|v| v.text()).and_then(|s| CollectMode::parse(&s)) {
       p.mode = m;
    }
-   if let Some(ci) = val.get("countIndex").and_then(|v| v.unsigned()) {
-      p.count_index = (ci as usize).min(MESSAGE_COUNTS.len() - 1);
+   if let Some(c) = val.get("messageCount").and_then(|v| v.unsigned()) {
+      p.message_count = (c as usize).clamp(100, 2000);
+   } else if let Some(ci) = val.get("countIndex").and_then(|v| v.unsigned()) {
+      p.message_count = MESSAGE_COUNTS[(ci as usize).min(MESSAGE_COUNTS.len() - 1)];
    }
-   if let Some(ti) = val.get("timeIndex").and_then(|v| v.unsigned()) {
-      p.time_index = (ti as usize).min(TIME_RANGES.len() - 1);
+   if let Some(h) = val.get("timeHours").and_then(|v| v.unsigned()) {
+      p.time_hours = h.clamp(1, 24);
+   } else if let Some(ti) = val.get("timeIndex").and_then(|v| v.unsigned()) {
+      p.time_hours = TIME_RANGES[(ti as usize).min(TIME_RANGES.len() - 1)];
    }
    if let Some(f) = val.get("format").and_then(|v| v.text()).and_then(|s| SummaryFormat::parse(&s)) {
       p.format = f;
@@ -201,10 +359,10 @@ fn load_prefs() -> PersistedPrefs {
 
 fn save_prefs(st: &DashboardState) {
    let json = format!(
-      "{{\"mode\":{},\"countIndex\":{},\"timeIndex\":{},\"format\":{}}}",
+      "{{\"mode\":{},\"messageCount\":{},\"timeHours\":{},\"format\":{}}}",
       json_escape(st.mode.as_str()),
-      st.count_index,
-      st.time_index,
+      st.message_count,
+      st.time_hours,
       json_escape(st.format.as_str()),
    );
    let _ = storage::set(PREFS_STORAGE_KEY, &json);
@@ -259,7 +417,7 @@ fn define_plugin_settings() {
          key:         "customPrompt".to_owned(),
          title:       "Custom Prompt".to_owned(),
          description: Some("Optional extra instructions applied to summaries.".to_owned()),
-         kind:        SettingKind::Multiline(String::new()),
+         kind:        SettingKind::Text(String::new()),
       },
    ];
    settings::define(&specs);
@@ -297,9 +455,10 @@ async fn open_dashboard_for_channel(channel_id: u64) {
       has_unread: unread.has_unread,
       unread_mentions: unread.mention_count,
       last_summary_time,
+      has_history: HISTORY.with_borrow(|h| !h.is_empty()),
       mode: prefs.mode,
-      count_index: prefs.count_index,
-      time_index: prefs.time_index,
+      message_count: prefs.message_count,
+      time_hours: prefs.time_hours,
       format: prefs.format,
       busy: BUSY.get(),
       progress_value: 0.0,
@@ -499,14 +658,21 @@ async fn run_summary_flow(
       meta.channel_name.clone()
    };
 
+   let finished_at = host::now();
    let result = SummaryResult {
+      id: finished_at,
+      channel_id,
       channel_title,
+      format,
       summary: resolved_summary,
       message_count: messages.len(),
       first_ts,
       last_ts,
+      created_at: finished_at,
       names: names_map.into_iter().collect(),
    };
+
+   push_history(result.clone());
 
    // Auto-send to webhook immediately when configured
    let webhook_url = cfg.webhook_url.trim();
@@ -533,14 +699,7 @@ async fn run_summary_flow(
       }
    }
 
-   DIALOG.set(ActiveDialog::None);
-   match open_result_dialog(&result, offset) {
-      Ok(view) => DIALOG.set(ActiveDialog::Result {
-         _view: view,
-         result,
-      }),
-      Err(err) => toast(&format!("Could not open summary: {err}")),
-   }
+   show_result(result, false);
 }
 
 fn format_copy_text(result: &SummaryResult) -> String {
@@ -548,7 +707,10 @@ fn format_copy_text(result: &SummaryResult) -> String {
       .summary
       .lines()
       .map(|line| {
-         if let Some(topic) = parse_topic(line) {
+         if is_segment_header(line) {
+            let clean = line.trim().trim_start_matches('🕒').trim();
+            format!("\n**{clean}**")
+         } else if let Some(topic) = parse_topic(line) {
             let safe = mentions_to_names(&topic, |id| result.name_of(id));
             format!("\n### {safe}")
          } else {
@@ -566,12 +728,13 @@ struct ChatSummaries;
    grants: [gateway, discord_read, http],
    description: "Summarize Discord channels with Gemini AI in native Discord dialogs.",
    version: "1.0.0",
-   author: "komi-juru (Sunbird WASM port)",
+   author: "komi-juru",
    min_sunbird: "2026.12.19.2012",
 )]
 impl Plugin for ChatSummaries {
    async fn init() -> Result<(), String> {
       define_plugin_settings();
+      HISTORY.set(load_history());
 
       let mut regs = Registrations::default();
 
@@ -639,7 +802,9 @@ impl Plugin for ChatSummaries {
          return;
       }
 
-      if matches!(event, UiEvent::Dismissed) && matches!(tag, TAG_DASH_ROOT | TAG_RES_ROOT) {
+      if matches!(event, UiEvent::Dismissed)
+         && matches!(tag, TAG_DASH_ROOT | TAG_RES_ROOT | TAG_HIST_ROOT)
+      {
          DIALOG.set(ActiveDialog::None);
          return;
       }
@@ -683,12 +848,16 @@ impl Plugin for ChatSummaries {
             if let UiEvent::Input(val) = event
                && let Ok(num) = val.parse::<f32>()
             {
-               let idx = num.round().max(0.0) as usize;
                DASH_STATE.with_borrow_mut(|st| {
                   if let Some(s) = st {
                      match s.mode {
-                        CollectMode::Count => s.count_index = idx.min(MESSAGE_COUNTS.len() - 1),
-                        CollectMode::Time => s.time_index = idx.min(TIME_RANGES.len() - 1),
+                        CollectMode::Count => {
+                           let snapped = ((num / 50.0).round() as usize) * 50;
+                           s.message_count = snapped.clamp(100, 2000);
+                        },
+                        CollectMode::Time => {
+                           s.time_hours = (num.round().max(1.0) as u64).clamp(1, 24);
+                        },
                         _ => {},
                      }
                      save_prefs(s);
@@ -707,8 +876,12 @@ impl Plugin for ChatSummaries {
                DASH_STATE.with_borrow_mut(|st| {
                   if let Some(s) = st {
                      match s.mode {
-                        CollectMode::Count => s.count_index = idx.min(MESSAGE_COUNTS.len() - 1),
-                        CollectMode::Time => s.time_index = idx.min(TIME_RANGES.len() - 1),
+                        CollectMode::Count => {
+                           s.message_count = MESSAGE_COUNTS[idx.min(MESSAGE_COUNTS.len() - 1)];
+                        },
+                        CollectMode::Time => {
+                           s.time_hours = TIME_RANGES[idx.min(TIME_RANGES.len() - 1)];
+                        },
                         _ => {},
                      }
                      save_prefs(s);
@@ -750,6 +923,11 @@ impl Plugin for ChatSummaries {
                }
             }
          },
+         TAG_DASH_FOOTER_HISTORY => {
+            if matches!(event, UiEvent::Press) {
+               show_history();
+            }
+         },
          TAG_DASH_FOOTER_CANCEL => {
             if matches!(event, UiEvent::Press) {
                CANCELLED.set(true);
@@ -763,12 +941,17 @@ impl Plugin for ChatSummaries {
                   run_summary_flow(
                      s.channel_id,
                      s.mode,
-                     MESSAGE_COUNTS[s.count_index.min(MESSAGE_COUNTS.len() - 1)],
-                     TIME_RANGES[s.time_index.min(TIME_RANGES.len() - 1)],
+                     s.message_count.clamp(100, 2000),
+                     s.time_hours.clamp(1, 24),
                      s.format,
                   )
                   .await;
                }
+            }
+         },
+         TAG_RES_FOOTER_BACK => {
+            if matches!(event, UiEvent::Press) {
+               show_history();
             }
          },
          TAG_RES_FOOTER_COPY => {
@@ -779,6 +962,49 @@ impl Plugin for ChatSummaries {
                      toast("Copied summary.");
                   }
                });
+            }
+         },
+         t if (TAG_HIST_OPEN_BASE..TAG_HIST_OPEN_BASE + 20).contains(&t) => {
+            if matches!(event, UiEvent::Press) {
+               let idx = (t - TAG_HIST_OPEN_BASE) as usize;
+               let item = HISTORY.with_borrow(|list| list.get(idx).cloned());
+               if let Some(it) = item {
+                  show_result(it, true);
+               }
+            }
+         },
+         t if (TAG_HIST_DEL_BASE..TAG_HIST_DEL_BASE + 20).contains(&t) => {
+            if matches!(event, UiEvent::Press) {
+               let idx = (t - TAG_HIST_DEL_BASE) as usize;
+               HISTORY.with_borrow_mut(|list| {
+                  if idx < list.len() {
+                     list.remove(idx);
+                     save_history(list);
+                  }
+               });
+               show_history();
+            }
+         },
+         TAG_HIST_FOOTER_BACK => {
+            if matches!(event, UiEvent::Press) {
+               if let Some(ch) = DASH_STATE
+                  .with_borrow(|st| st.as_ref().map(|s| s.channel_id))
+                  .or_else(|| current_place().channel)
+               {
+                  open_dashboard_for_channel(ch).await;
+               } else {
+                  DIALOG.set(ActiveDialog::None);
+               }
+            }
+         },
+         TAG_HIST_FOOTER_CLEAR => {
+            if matches!(event, UiEvent::Press) {
+               HISTORY.with_borrow_mut(|list| {
+                  list.clear();
+                  save_history(list);
+               });
+               toast("Cleared history.");
+               show_history();
             }
          },
          _ => {},

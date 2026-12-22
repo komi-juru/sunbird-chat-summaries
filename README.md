@@ -24,4 +24,4 @@ Summarize Discord channels in seconds using Gemini AI, built natively for [Sunbi
   - **Unread**: Messages since your last read marker
   - **New**: Messages since your last summary in that channel
 - Pick a summary style: **Topics**, **Time**, **TL;DR**, or **Decisions**.
-- Click **Summarize**. Mentions in the summary are clickable, and if a Discord Webhook URL is set, it's sent automatically.
+- Click **Summarize**. Mentions in the summary are clickable, recent summaries are saved in **History**, and if a Discord Webhook URL is set, it's sent automatically.

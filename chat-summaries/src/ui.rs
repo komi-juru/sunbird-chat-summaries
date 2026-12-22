@@ -4,30 +4,34 @@ use crate::core::{
    SummaryFormat,
    TIME_RANGES,
    format_clock,
+   format_short_datetime,
    is_segment_header,
    mentions_to_names,
    parse_topic,
 };
-use crate::sunbird::plugin::ui::{
-   Align,
-   Button,
-   ButtonStyle,
-   Component,
-   Dialog,
-   DialogSize,
-   Mounted,
-   Node,
-   Progress,
-   Scroll,
-   Select,
-   SelectEntry,
-   Slider,
-   SliderMark,
-   Space,
-   Stack,
-   Text,
-   TextStyle,
-   open_dialog,
+use crate::sunbird::plugin::{
+   types::Icon,
+   ui::{
+      Align,
+      Button,
+      ButtonStyle,
+      Component,
+      Dialog,
+      DialogSize,
+      Mounted,
+      Node,
+      Progress,
+      Scroll,
+      Select,
+      SelectEntry,
+      Slider,
+      SliderMark,
+      Space,
+      Stack,
+      Text,
+      TextStyle,
+      open_dialog,
+   },
 };
 
 // Top-level action tags
@@ -42,12 +46,21 @@ pub const TAG_DASH_VALUE_SLIDER: u32 = 106;
 pub const TAG_DASH_VALUE_BTN_BASE: u32 = 107; // 107..=111 (mobile fallback)
 pub const TAG_DASH_FORMAT_SEG: u32 = 112;
 pub const TAG_DASH_FORMAT_BTN_BASE: u32 = 113; // 113..=116 (mobile fallback)
+pub const TAG_DASH_FOOTER_HISTORY: u32 = 119;
 pub const TAG_DASH_FOOTER_CANCEL: u32 = 120;
 pub const TAG_DASH_FOOTER_RUN: u32 = 121;
 
 // Result dialog tags
 pub const TAG_RES_ROOT: u32 = 200;
-pub const TAG_RES_FOOTER_COPY: u32 = 201;
+pub const TAG_RES_FOOTER_BACK: u32 = 201;
+pub const TAG_RES_FOOTER_COPY: u32 = 202;
+
+// History dialog tags
+pub const TAG_HIST_ROOT: u32 = 300;
+pub const TAG_HIST_OPEN_BASE: u32 = 310; // 310..=329
+pub const TAG_HIST_DEL_BASE: u32 = 340; // 340..=359
+pub const TAG_HIST_FOOTER_BACK: u32 = 390;
+pub const TAG_HIST_FOOTER_CLEAR: u32 = 391;
 
 #[derive(Clone, Debug)]
 pub struct DashboardState {
@@ -56,9 +69,10 @@ pub struct DashboardState {
    pub has_unread:        bool,
    pub unread_mentions:   u64,
    pub last_summary_time: Option<String>,
+   pub has_history:       bool,
    pub mode:              CollectMode,
-   pub count_index:       usize,
-   pub time_index:        usize,
+   pub message_count:     usize,
+   pub time_hours:        u64,
    pub format:            SummaryFormat,
    pub busy:              bool,
    pub progress_value:    f32,
@@ -67,11 +81,15 @@ pub struct DashboardState {
 
 #[derive(Clone, Debug)]
 pub struct SummaryResult {
+   pub id:            u64,
+   pub channel_id:    u64,
    pub channel_title: String,
+   pub format:        SummaryFormat,
    pub summary:       String,
    pub message_count: usize,
    pub first_ts:      u64,
    pub last_ts:       u64,
+   pub created_at:    u64,
    pub names:         Vec<(u64, String)>,
 }
 
@@ -96,10 +114,14 @@ pub struct DashboardView {
    pub progress_bar:   Option<Node>,
    pub progress_label: Option<Node>,
    pub footer:         Node,
-   pub footer_button:  Option<Node>,
+   pub footer_buttons: Vec<Node>,
 }
 
 pub struct ResultView {
+   pub _dialog: Mounted,
+}
+
+pub struct HistoryView {
    pub _dialog: Mounted,
 }
 
@@ -131,12 +153,19 @@ fn text_node(tag: u32, value: &str, style: TextStyle) -> Option<Node> {
    .ok()
 }
 
-fn button_node(tag: u32, label: &str, style: ButtonStyle, active: bool, disabled: bool) -> Option<Node> {
+fn button_node(
+   tag: u32,
+   label: &str,
+   icon: Option<&str>,
+   style: ButtonStyle,
+   active: bool,
+   disabled: bool,
+) -> Option<Node> {
    Node::create(
       tag,
       &Component::Button(Button {
          label: label.to_owned(),
-         icon: None,
+         icon: icon.map(|n| Icon::Mana(n.to_owned())),
          style,
          active,
          disabled,
@@ -147,14 +176,10 @@ fn button_node(tag: u32, label: &str, style: ButtonStyle, active: bool, disabled
 
 fn scope_caption_text(state: &DashboardState) -> Option<String> {
    match state.mode {
-      CollectMode::Count => {
-         let count = MESSAGE_COUNTS[state.count_index.min(MESSAGE_COUNTS.len() - 1)];
-         Some(format!("Latest {count} messages"))
-      },
+      CollectMode::Count => Some(format!("Latest {} messages", state.message_count)),
       CollectMode::Time => {
-         let hours = TIME_RANGES[state.time_index.min(TIME_RANGES.len() - 1)];
-         let unit = if hours == 1 { "hour" } else { "hours" };
-         Some(format!("Last {hours} {unit}"))
+         let unit = if state.time_hours == 1 { "hour" } else { "hours" };
+         Some(format!("Last {} {unit}", state.time_hours))
       },
       CollectMode::Unread | CollectMode::SinceLast => None,
    }
@@ -166,7 +191,6 @@ fn build_scope_control(state: &DashboardState) -> Option<(Node, Option<Node>)> {
 
    match state.mode {
       CollectMode::Count => {
-         let idx = state.count_index.min(MESSAGE_COUNTS.len() - 1);
          if let Some(text) = scope_caption_text(state)
             && let Some(caption) = text_node(TAG_DASH_ROOT, &text, TextStyle::Muted)
          {
@@ -174,26 +198,21 @@ fn build_scope_control(state: &DashboardState) -> Option<(Node, Option<Node>)> {
             caption_node = Some(caption);
          }
 
-         let marks: Vec<SliderMark> = MESSAGE_COUNTS
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| SliderMark {
-               value: i as f32,
-               label: Some(if c >= 1000 {
-                  format!("{}k", c / 1000)
-               } else {
-                  c.to_string()
-               }),
-            })
-            .collect();
+         let marks = vec![
+            SliderMark { value: 100.0, label: Some("100".to_owned()) },
+            SliderMark { value: 500.0, label: Some("500".to_owned()) },
+            SliderMark { value: 1000.0, label: Some("1k".to_owned()) },
+            SliderMark { value: 1500.0, label: Some("1.5k".to_owned()) },
+            SliderMark { value: 2000.0, label: Some("2k".to_owned()) },
+         ];
 
          if let Ok(slider) = Node::create_slider(
             TAG_DASH_VALUE_SLIDER,
             &Slider {
-               min: 0.0,
-               max: (MESSAGE_COUNTS.len() - 1) as f32,
-               step: 1.0,
-               value: idx as f32,
+               min: 100.0,
+               max: 2000.0,
+               step: 50.0,
+               value: (state.message_count.clamp(100, 2000)) as f32,
                marks,
             },
          ) {
@@ -201,11 +220,13 @@ fn build_scope_control(state: &DashboardState) -> Option<(Node, Option<Node>)> {
          } else {
             let btns = Node::create(TAG_DASH_ROOT, &row(Space::Xs, true)).ok()?;
             for (i, &c) in MESSAGE_COUNTS.iter().enumerate() {
+               let active = c == state.message_count;
                if let Some(b) = button_node(
                   TAG_DASH_VALUE_BTN_BASE + i as u32,
                   &c.to_string(),
-                  if i == idx { ButtonStyle::Primary } else { ButtonStyle::Pill },
-                  i == idx,
+                  None,
+                  if active { ButtonStyle::Primary } else { ButtonStyle::Pill },
+                  active,
                   state.busy,
                ) {
                   btns.insert(&b, None);
@@ -215,7 +236,6 @@ fn build_scope_control(state: &DashboardState) -> Option<(Node, Option<Node>)> {
          }
       },
       CollectMode::Time => {
-         let idx = state.time_index.min(TIME_RANGES.len() - 1);
          if let Some(text) = scope_caption_text(state)
             && let Some(caption) = text_node(TAG_DASH_ROOT, &text, TextStyle::Muted)
          {
@@ -223,22 +243,21 @@ fn build_scope_control(state: &DashboardState) -> Option<(Node, Option<Node>)> {
             caption_node = Some(caption);
          }
 
-         let marks: Vec<SliderMark> = TIME_RANGES
-            .iter()
-            .enumerate()
-            .map(|(i, &h)| SliderMark {
-               value: i as f32,
-               label: Some(format!("{h}h")),
-            })
-            .collect();
+         let marks = vec![
+            SliderMark { value: 1.0, label: Some("1h".to_owned()) },
+            SliderMark { value: 6.0, label: Some("6h".to_owned()) },
+            SliderMark { value: 12.0, label: Some("12h".to_owned()) },
+            SliderMark { value: 18.0, label: Some("18h".to_owned()) },
+            SliderMark { value: 24.0, label: Some("24h".to_owned()) },
+         ];
 
          if let Ok(slider) = Node::create_slider(
             TAG_DASH_VALUE_SLIDER,
             &Slider {
-               min: 0.0,
-               max: (TIME_RANGES.len() - 1) as f32,
+               min: 1.0,
+               max: 24.0,
                step: 1.0,
-               value: idx as f32,
+               value: (state.time_hours.clamp(1, 24)) as f32,
                marks,
             },
          ) {
@@ -246,11 +265,13 @@ fn build_scope_control(state: &DashboardState) -> Option<(Node, Option<Node>)> {
          } else {
             let btns = Node::create(TAG_DASH_ROOT, &row(Space::Xs, true)).ok()?;
             for (i, &h) in TIME_RANGES.iter().enumerate() {
+               let active = h == state.time_hours;
                if let Some(b) = button_node(
                   TAG_DASH_VALUE_BTN_BASE + i as u32,
                   &format!("{h}h"),
-                  if i == idx { ButtonStyle::Primary } else { ButtonStyle::Pill },
-                  i == idx,
+                  None,
+                  if active { ButtonStyle::Primary } else { ButtonStyle::Pill },
+                  active,
                   state.busy,
                ) {
                   btns.insert(&b, None);
@@ -288,18 +309,33 @@ fn build_scope_control(state: &DashboardState) -> Option<(Node, Option<Node>)> {
    Some((wrap, caption_node))
 }
 
-fn set_dashboard_footer(footer: &Node, slot: &mut Option<Node>, busy: bool) {
-   if let Some(old) = slot.take() {
-      footer.remove(&old);
+fn populate_dashboard_footer(footer: &Node, old: &mut Vec<Node>, busy: bool, has_history: bool) {
+   for node in old.drain(..) {
+      footer.remove(&node);
    }
-   let next = if busy {
-      button_node(TAG_DASH_FOOTER_CANCEL, "Cancel", ButtonStyle::Danger, false, false)
-   } else {
-      button_node(TAG_DASH_FOOTER_RUN, "Summarize", ButtonStyle::Primary, false, false)
-   };
-   if let Some(b) = next {
+   if busy {
+      if let Some(b) = button_node(TAG_DASH_FOOTER_CANCEL, "Cancel", None, ButtonStyle::Danger, false, false) {
+         footer.insert(&b, None);
+         old.push(b);
+      }
+      return;
+   }
+   if has_history
+      && let Some(b) = button_node(
+         TAG_DASH_FOOTER_HISTORY,
+         "History",
+         None,
+         ButtonStyle::Secondary,
+         false,
+         false,
+      )
+   {
       footer.insert(&b, None);
-      *slot = Some(b);
+      old.push(b);
+   }
+   if let Some(b) = button_node(TAG_DASH_FOOTER_RUN, "Summarize", None, ButtonStyle::Primary, false, false) {
+      footer.insert(&b, None);
+      old.push(b);
    }
 }
 
@@ -327,6 +363,7 @@ pub fn open_dashboard(state: &DashboardState) -> Result<DashboardView, String> {
          if let Some(b) = button_node(
             TAG_DASH_MODE_BTN_BASE + i as u32,
             m.label(),
+            None,
             if *m == state.mode { ButtonStyle::Primary } else { ButtonStyle::Pill },
             *m == state.mode,
             state.busy,
@@ -371,6 +408,7 @@ pub fn open_dashboard(state: &DashboardState) -> Result<DashboardView, String> {
          if let Some(b) = button_node(
             TAG_DASH_FORMAT_BTN_BASE + i as u32,
             f.label(),
+            None,
             if *f == state.format { ButtonStyle::Primary } else { ButtonStyle::Pill },
             *f == state.format,
             state.busy,
@@ -385,8 +423,8 @@ pub fn open_dashboard(state: &DashboardState) -> Result<DashboardView, String> {
    root.insert(&progress_slot, None);
 
    let footer = Node::create(TAG_DASH_ROOT, &row(Space::Sm, false)).map_err(|e| format!("{e:?}"))?;
-   let mut footer_button = None;
-   set_dashboard_footer(&footer, &mut footer_button, state.busy);
+   let mut footer_buttons = Vec::new();
+   populate_dashboard_footer(&footer, &mut footer_buttons, state.busy, state.has_history);
 
    let dialog = open_dialog(
       &Dialog {
@@ -409,7 +447,7 @@ pub fn open_dashboard(state: &DashboardState) -> Result<DashboardView, String> {
       progress_bar: None,
       progress_label: None,
       footer,
-      footer_button,
+      footer_buttons,
    };
    if state.busy {
       update_dashboard_progress(&mut view, state.progress_value, &state.status_text);
@@ -439,8 +477,8 @@ pub fn update_dashboard_caption(view: &DashboardView, state: &DashboardState) {
    }
 }
 
-pub fn refresh_dashboard_footer(view: &mut DashboardView, busy: bool) {
-   set_dashboard_footer(&view.footer, &mut view.footer_button, busy);
+pub fn refresh_dashboard_footer(view: &mut DashboardView, busy: bool, has_history: bool) {
+   populate_dashboard_footer(&view.footer, &mut view.footer_buttons, busy, has_history);
 }
 
 pub fn update_dashboard_progress(view: &mut DashboardView, value: f32, status: &str) {
@@ -495,7 +533,11 @@ pub fn clear_dashboard_progress(view: &mut DashboardView) {
    view.progress_label = None;
 }
 
-pub fn open_result_dialog(result: &SummaryResult, offset_sec: i32) -> Result<ResultView, String> {
+pub fn open_result_dialog(
+   result: &SummaryResult,
+   offset_sec: i32,
+   from_history: bool,
+) -> Result<ResultView, String> {
    let root = Node::create(TAG_RES_ROOT, &col(Space::Sm)).map_err(|e| format!("{e:?}"))?;
 
    let scroll = Node::create(
@@ -580,19 +622,25 @@ pub fn open_result_dialog(result: &SummaryResult, offset_sec: i32) -> Result<Res
    root.insert(&scroll, None);
 
    let footer = Node::create(TAG_RES_ROOT, &row(Space::Sm, false)).map_err(|e| format!("{e:?}"))?;
-   if let Some(b) = button_node(TAG_RES_FOOTER_COPY, "Copy", ButtonStyle::Primary, false, false) {
+   if from_history
+      && let Some(b) = button_node(TAG_RES_FOOTER_BACK, "Back", None, ButtonStyle::Secondary, false, false)
+   {
+      footer.insert(&b, None);
+   }
+   if let Some(b) = button_node(TAG_RES_FOOTER_COPY, "Copy", None, ButtonStyle::Primary, false, false) {
       footer.insert(&b, None);
    }
 
    let subtitle = if result.first_ts > 0 && result.last_ts > 0 {
       format!(
-         "{} messages · {}–{}",
+         "{} · {} messages · {}–{}",
+         result.format.label(),
          result.message_count,
          format_clock(result.first_ts, offset_sec),
          format_clock(result.last_ts, offset_sec)
       )
    } else {
-      format!("{} messages", result.message_count)
+      format!("{} · {} messages", result.format.label(), result.message_count)
    };
 
    let dialog = open_dialog(
@@ -607,4 +655,105 @@ pub fn open_result_dialog(result: &SummaryResult, offset_sec: i32) -> Result<Res
    .map_err(|e| format!("{e:?}"))?;
 
    Ok(ResultView { _dialog: dialog })
+}
+
+pub fn open_history_dialog(items: &[SummaryResult], offset_sec: i32) -> Result<HistoryView, String> {
+   let root = Node::create(TAG_HIST_ROOT, &col(Space::Sm)).map_err(|e| format!("{e:?}"))?;
+
+   if items.is_empty() {
+      if let Some(t) = text_node(TAG_HIST_ROOT, "No saved summaries yet.", TextStyle::Muted) {
+         root.insert(&t, None);
+      }
+   } else {
+      let scroll = Node::create(
+         TAG_HIST_ROOT,
+         &Component::Scroll(Scroll {
+            max_height: Some(420),
+            columns:    1,
+         }),
+      )
+      .map_err(|e| format!("{e:?}"))?;
+      let list = Node::create(TAG_HIST_ROOT, &col(Space::Xs)).map_err(|e| format!("{e:?}"))?;
+
+      for (i, item) in items.iter().take(20).enumerate() {
+         if i > 0
+            && let Ok(div) = Node::create(TAG_HIST_ROOT, &Component::Divider)
+         {
+            list.insert(&div, None);
+         }
+
+         let info = Node::create(TAG_HIST_ROOT, &col(Space::None)).map_err(|e| format!("{e:?}"))?;
+         if let Some(title) = text_node(TAG_HIST_ROOT, &item.channel_title, TextStyle::Heading) {
+            info.insert(&title, None);
+         }
+         let meta = format!(
+            "{} · {} messages · {}",
+            item.format.label(),
+            item.message_count,
+            format_short_datetime(item.created_at, offset_sec)
+         );
+         if let Some(sub) = text_node(TAG_HIST_ROOT, &meta, TextStyle::Muted) {
+            info.insert(&sub, None);
+         }
+
+         let controls = Node::create(TAG_HIST_ROOT, &row(Space::Xs, false)).map_err(|e| format!("{e:?}"))?;
+         if let Some(open_btn) = button_node(
+            TAG_HIST_OPEN_BASE + i as u32,
+            "Open",
+            None,
+            ButtonStyle::Secondary,
+            false,
+            false,
+         ) {
+            controls.insert(&open_btn, None);
+         }
+         if let Some(del_btn) = button_node(
+            TAG_HIST_DEL_BASE + i as u32,
+            "Delete",
+            Some("Trash"),
+            ButtonStyle::Icon,
+            false,
+            false,
+         ) {
+            controls.insert(&del_btn, None);
+         }
+
+         // Native Discord hover-reveal row on Desktop; clean stacked fallback on phones
+         if let Ok(hover_row) = Node::create_hover_row(TAG_HIST_ROOT) {
+            hover_row.insert(&info, None);
+            hover_row.insert(&controls, None);
+            list.insert(&hover_row, None);
+         } else if let Ok(fallback) = Node::create(TAG_HIST_ROOT, &col(Space::Xs)) {
+            fallback.insert(&info, None);
+            fallback.insert(&controls, None);
+            list.insert(&fallback, None);
+         }
+      }
+
+      scroll.insert(&list, None);
+      root.insert(&scroll, None);
+   }
+
+   let footer = Node::create(TAG_HIST_ROOT, &row(Space::Sm, false)).map_err(|e| format!("{e:?}"))?;
+   if !items.is_empty()
+      && let Some(b) = button_node(TAG_HIST_FOOTER_CLEAR, "Clear All", None, ButtonStyle::Danger, false, false)
+   {
+      footer.insert(&b, None);
+   }
+   if let Some(b) = button_node(TAG_HIST_FOOTER_BACK, "Back", None, ButtonStyle::Secondary, false, false) {
+      footer.insert(&b, None);
+   }
+
+   let dialog = open_dialog(
+      &Dialog {
+         title:    "History".to_owned(),
+         subtitle: Some("Recent summaries saved locally".to_owned()),
+         size:     DialogSize::Medium,
+      },
+      &root,
+      Some(&footer),
+   )
+   .map_err(|e| format!("{e:?}"))?;
+
+   Ok(HistoryView { _dialog: dialog })
 }
