@@ -1,3 +1,5 @@
+https://github.com/user-attachments/assets/767666b4-9b2d-4ea0-8a4c-f3c447f04c40
+
 # Sunbird Chat Summaries
 
 Summarize Discord channels in seconds using Gemini AI, built natively for [Sunbird](https://github.com/sunbird-tools/sunbird).
